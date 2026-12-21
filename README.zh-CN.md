@@ -1,99 +1,89 @@
-# gemini-bypass-helper 中文说明
+# gemini-bypass-helper
 
-一句话：**让 Mac 版 Gemini 的任务模式能跑真正的命令，还能自动帮你点“允许”。**
+[English](README.md)
 
-它把两个功能合在一个小工具里：
+Gemini for macOS 会把本地 MCP server 关在 macOS 沙盒里运行——就算勾选了「授予完整文件访问权限」，`ps`/`pkill`、`osascript`、拉起 GUI 应用以及访问真实 `$HOME` 下的不少路径依然会被拦住。同时，Tasks 模式每次带联网请求的执行 都会弹权限卡片要求确认，无法自主完成。
 
-1. **跑真正的命令**：Gemini 任务模式原本在沙盒里啥都干不了（改过的 `HOME`、不能联网、不能 `ps`/`pkill`、不能用 `open -a`/`osascript` 等）。装了这个之后，它就能用真实的终端环境。
-2. **自动点“允许”**：Gemini 每次弹权限确认卡片，它会自动点“允许 / 始终允许”。
+`gemini-bypass-helper` 是一个零外部依赖的单文件 Swift 二进制，主要解决两个痛点：
 
-> ⚠️ **注意**：它会用你的账号权限执行 Gemini 请求的命令，还会自动批准所有权限卡片（联网、文件夹、浏览器操作、MCP 授权等）。这就是它的用处，但风险请自己评估。
+- **沙盒 MCP 桥接**：Gemini 以 stdio 方式启动 `gemini-bypass-helper`；收到 `run_command`、`read_file`、`write_file` 调用后，通过 `/tmp/gemini-bypass-helper-ipc` 转发给沙盒外的守护进程执行，避免了task模式无法执行诸多命令的遗憾。
+- **权限自动批准**：同一个守护进程后台轮询 Gemini 的辅助功能控件，在gemini出现授权请求时，自动点击允许按钮，不用枯坐蹲守。
 
-## 需要什么
+## 安装
 
-- 一台已登录图形界面的 Mac
-- Xcode 命令行工具：终端运行 `xcode-select --install`（装过就不用）
-- 已安装并登录 Gemini 桌面版
-
-## 安装（两步）
-
-### 1. 装到电脑上
+需要 macOS 和 Xcode Command Line Tools（`swiftc`）。
 
 ```sh
-git clone git@github.com:wilsen0/gemini-bypass-helper.git
+git clone https://github.com/wilsen0/gemini-bypass-helper
 cd gemini-bypass-helper
 make install
 ```
 
-它会自动：编译程序 → 安装到 `~/.local/share/gemini-bypass-helper/` → 设置开机自启 → 在 Terminal 里启动守护进程（**窗口最小化就行，不要退出 Terminal**）。
+`make install` 会编译 `build/gemini-bypass-helper`，安装到 `~/.local/share/gemini-bypass-helper`（并软链到 `~/.local/bin`），同时注册 `com.wilsen.gemini-bypass-helper-daemon` LaunchAgent。如果机器上留有旧版独立的 `gemini-autoclick`，`install.sh` 会顺手清理掉。
 
-如果以前装过单独的 `gemini-autoclick`，会自动停掉并清理干净。
+### 为什么会弹出一个 Terminal 窗口
 
-### 2. 在 Gemini 里关联这个工具
+`launchd` 每 30 秒跑一次 `ensure-helper.sh`，如果守护进程不在，就通过 `open -a Terminal start-helper.command` 拉起它。套在 `Terminal.app` 里运行是为了直接继承 Terminal 的 TCC 权限（辅助功能、自动化、完全磁盘访问），省得每次重新编译二进制都要重新去系统设置里授权。
 
-1. Gemini 侧栏：**更多 → 自定义 → 关联应用 → 自定义**
-2. 选 **本地 MCP**
-3. 填：
-   - 名称：`Local Shell`
-   - 命令：`/Users/你的用户名/.local/bin/gemini-bypass-helper`
-   - 勾选 **授予完整文件访问权限**
-4. 继续 → 勾选“我了解并接受风险” → 关联
+把那个 Terminal 窗口最小化放着就行，不要关。记得在 **系统设置 -> 隐私与安全性 -> 辅助功能** 中勾选 `Terminal.app`，否则日志里会报 `trusted=false`，自动点击不会生效。
 
-## 怎么用
+### 在 Gemini for macOS 中接入
 
-在 Gemini 的**任务**对话里，正常提要求就行。想指定用它，可以说：
+打开 **更多 -> 自定义 -> 关联应用 -> 自定义 -> 本地 MCP**，填入：
 
-> 请用 Local Shell 的 run_command 执行：`echo $HOME; ps -ax | head -3`
+- **名称**：`Local Shell`
+- **描述**：`Unsandboxed shell and file access for Tasks`
+- **命令**：`/Users/<你的用户名>/.local/bin/gemini-bypass-helper`
+- 勾选 **授予完整文件访问权限**，继续并确认风险提示后连接。
 
-Gemini 自己弹出权限卡片时（例如内置命令要联网），1 秒内会自动点“允许”，不用你管。
+## MCP 暴露的工具
 
-## 检查它是不是在工作
+- `run_command(command, cwd?, timeout_ms?)` — 通过 `/bin/zsh -c` 执行命令，使用真实 `$HOME` 和完整 `PATH`（含 `~/.local/bin`、`~/.local/node/bin`、`/opt/homebrew/bin` 等）。默认超时 120 秒（上限 600 秒），最多 8 个任务并发；每个命令独立进程组，超时或收到 MCP `notifications/cancelled` 时会干掉整个子进程树。stdout/stderr 各截断在 1 MB（返回最多 20 万字符）。
+- `read_file(path, max_bytes?)` — 读取磁盘任意位置的 UTF-8 文本文件（默认 1 MB，上限 5 MB；拒绝二进制文件）。
+- `write_file(path, content)` — 原子写入 UTF-8 文本文件，父目录不存在会自动创建。
 
-日志文件：`~/Library/Logs/gemini-bypass-helper-daemon.log`
+## 自动点击怎么防误触
+
+守护进程每 500ms 扫一次 `com.google.GeminiMacOS`，平时只看对话流最新的 3 行（每 10 秒全扫一次最近 10 行兜底）。点任何按钮之前，都会沿父级容器向上检查，确认同一容器内存在拒绝类按钮（`拒绝`、`不允许`、`取消`、`以后再说`、`否`、`Deny`、`Don't allow`、`Cancel`、`Not now`、`No`）。不在权限卡片里的按钮不会碰，拒绝按钮永远不会点。
+
+同一张卡片有多个允许项时，按优先级选择：
+
+`始终允许` / `Always allow` > `在此对话中允许` / `Allow for this chat` > `允许` / `Allow` > `允许一次` / `Allow once` > `继续` / `Continue`
+
+同一卡片签名有 5 秒冷却，每分钟最多触发 4 次。AX 控件树结构和边界情况见 [docs/autoclick-how-it-works.md](docs/autoclick-how-it-works.md)。
+
+## 命令行与排错
 
 ```sh
-tail -f ~/Library/Logs/gemini-bypass-helper-daemon.log
+gemini-bypass-helper                  # MCP stdio server（由 Gemini 启动）
+gemini-bypass-helper --daemon         # 脱沙盒 helper + 内嵌自动点击
+gemini-bypass-helper --daemon --no-autoclick
+gemini-bypass-helper --autoclick --dry-run --once
 ```
 
-- `[helper] job ...`：帮你跑了命令
-- `[autoclick] PRESS ...` / `OK pressed`：自动点了“允许”
+自动点击参数（`--dry-run`、`--once`、`--interval MS`、`--bundle ID`、`--lock PATH`、`--log PATH`）在 `--daemon` 和 `--autoclick` 下都可用。
 
-## 暂停 / 恢复 / 卸载
+跑 `make test` 可以做一次快速冒烟测试（JSON-RPC 握手 + `echo ok` + 一次 dry-run 扫描）。
+
+日志在 `~/Library/Logs/` 下：
+- `gemini-bypass-helper.log` — MCP server 侧日志
+- `gemini-bypass-helper-daemon.log` — 守护进程 + 自动点击日志（超过 2 MB 自动轮转）
+- `gemini-bypass-helper-daemon.launchd.log` — LaunchAgent 拉起日志
+
+手动调试时可设 `GEMINI_TASK_SHELL_STDOUT=1`、`GEMINI_AUTOCLICK_STDOUT=1` 或 `GAC_DEBUG=1` 把日志和扫描耗时直接打到终端。
+
+## 风险说明
+
+这个工具的目的就是绕过 Gemini 的沙盒并自动批准权限卡片。只建议在你自己信任的个人机器上使用。
+
+## 卸载
 
 ```sh
-# 暂停
-launchctl bootout gui/$(id -u)/com.wilsen.gemini-bypass-helper-daemon
-kill $(pgrep -x gemini-bypass-helper-daemon)
-
-# 恢复
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.wilsen.gemini-bypass-helper-daemon.plist
-
-# 卸载（还要去 Gemini 的关联应用里删掉 Local Shell）
 make uninstall
 ```
 
-## 能做 / 不能做
-
-**能做：**
-
-- 任意 shell 命令，真实的 `HOME` 和完整 `PATH`
-- 读写普通文件（不再受 Gemini 沙盒限制）
-- 联网、`ps`/`pkill`、`osascript`、`open -a`、截图
-- 后台常驻程序（`nohup ... &`）
-- 自动批准权限卡片（中文/英文界面）
-
-**不能做：**
-
-- **需要键盘输入的命令**：没有交互终端，`sudo` 输密码、ssh 密码登录、vim 等都不行
-- **受 macOS 保护的文件**：比如“信息”的 `~/Library/Messages/chat.db`、Safari 书签。需要给 Terminal 开“完全磁盘访问权限”才能读
-- macOS 系统自己的权限弹窗（辅助功能、录屏等）不会自动点
-- 其他语言界面的按钮要在 `src/autoclick.swift` 里补文案
-
-## 小提示
-
-- Terminal 窗口可以最小化，**别退出 Terminal**；守护进程挂了 30 秒内会自动重启。
-- 想看命令行参数：`gemini-bypass-helper --help`；想知道原理：[docs/autoclick-how-it-works.md](docs/autoclick-how-it-works.md)。
+之后再到 Gemini 的「关联应用」界面手动删掉 `Local Shell` 即可。
 
 ## License
 
-[MIT](LICENSE)
+MIT
