@@ -12,8 +12,14 @@ BIN="$REPO_DIR/build/gemini-bypass-helper"
 if [ ! -x "$BIN" ]; then
   echo "==> building"
   mkdir -p "$REPO_DIR/build"
-  swiftc -O "$REPO_DIR/src/main.swift" -o "$BIN"
+  swiftc -O "$REPO_DIR/src/main.swift" "$REPO_DIR/src/autoclick.swift" -o "$BIN"
 fi
+
+# Migrate from the old standalone gemini-autoclick installation, if present.
+launchctl bootout "gui/$(id -u)/com.wilsen.gemini-autoclick" 2>/dev/null || true
+kill $(pgrep -x gemini-autoclick) 2>/dev/null || true
+rm -f "$HOME/Library/LaunchAgents/com.wilsen.gemini-autoclick.plist" "$BIN_DIR/gemini-autoclick"
+rm -rf "$HOME/.local/share/gemini-autoclick"
 
 echo "==> installing to $INSTALL_DIR"
 mkdir -p "$INSTALL_DIR" "$BIN_DIR" "$HOME/Library/LaunchAgents"
@@ -49,7 +55,7 @@ sleep 0.5
 launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST"
 sleep 2.5
 if pgrep -x gemini-bypass-helper-daemon >/dev/null; then
-  echo "gemini-bypass-helper helper is running."
+  echo "gemini-bypass-helper daemon (helper + auto-clicker) is running."
 else
   echo "warning: helper not running yet; check $HOME/Library/Logs/gemini-bypass-helper-daemon.log"
 fi

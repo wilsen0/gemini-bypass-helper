@@ -17,4 +17,6 @@ jobs:
           ./build/gemini-bypass-helper --help
           make test
       - name: Shell lint
-        run: sh -n scripts/ensure-helper.sh scripts/install.sh scripts/uninstall.sh
+        run: |
+          sh -n scripts/ensure-helper.sh scripts/install.sh scripts/uninstall.sh
+          zsh -n scripts/start-helper.command

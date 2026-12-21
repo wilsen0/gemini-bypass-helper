@@ -4,9 +4,11 @@ BIN := build/gemini-bypass-helper
 
 build: $(BIN)
 
-$(BIN): src/main.swift
+SRC := src/main.swift src/autoclick.swift
+
+$(BIN): $(SRC)
 	@mkdir -p build
-	swiftc -O src/main.swift -o $(BIN)
+	swiftc -O $(SRC) -o $(BIN)
 
 test: build
 	printf '%s\n' \
@@ -14,6 +16,8 @@ test: build
 	  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
 	  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"echo ok"}}}' \
 	  | $(BIN) | head -3
+	$(BIN) --autoclick --once --dry-run --lock /tmp/gemini-bypass-helper-test.lock --log /tmp/gemini-bypass-helper-test.log
+	rm -f /tmp/gemini-bypass-helper-test.lock /tmp/gemini-bypass-helper-test.log
 
 install: build
 	./scripts/install.sh

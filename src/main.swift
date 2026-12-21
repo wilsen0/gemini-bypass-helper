@@ -1,15 +1,17 @@
-// gemini-bypass-helper — MCP (stdio) server that runs commands unsandboxed for Gemini Tasks.
+// gemini-bypass-helper — MCP (stdio) server + unsandboxed daemon for Gemini Tasks.
 //
 // Modes:
-//   (default)   MCP stdio server (newline-delimited JSON-RPC 2.0)
-//   --helper    unsandboxed helper daemon that executes jobs received over a /tmp spool dir
+//   (default)       MCP stdio server (newline-delimited JSON-RPC 2.0)
+//   --daemon        unsandboxed helper daemon (+ embedded permission auto-clicker)
+//   --helper        alias for --daemon
+//   --autoclick     standalone auto-clicker loop (legacy gemini-autoclick behavior)
 //
 // The Gemini app spawns MCP servers inside a macOS sandbox, even with "full file
 // access" (which still blocks process-info/signal/osascript/GUI). So the MCP
 // server forwards tool calls to the helper daemon running outside any sandbox.
 // If the helper is not running, it falls back to executing locally (sandboxed).
 //
-// Design notes (v1.2.0):
+// Design notes (v1.3.0):
 //   - Helper executes jobs concurrently (up to 8) on an OperationQueue.
 //   - Helper is event-driven (kqueue on the IPC dir) with a low-frequency safety timer.
 //   - Helper publishes a heartbeat file; the MCP side detects a dead helper quickly
@@ -23,51 +25,106 @@
 import Foundation
 import Darwin
 
-let VERSION = "1.2.0"
+let VERSION = "1.3.0"
 let HOME = NSHomeDirectory()
 let logPath = "\(HOME)/Library/Logs/gemini-bypass-helper.log"
 let helperLogPath = "\(HOME)/Library/Logs/gemini-bypass-helper-daemon.log"
 let IPC_DIR = "/tmp/gemini-bypass-helper-ipc"
 let HEARTBEAT_PATH = "\(IPC_DIR)/helper.hb"
 let LOCK_PATH = "\(IPC_DIR)/helper.lock"
-let isHelperMode = CommandLine.arguments.contains("--helper")
-let currentLogPath = isHelperMode ? helperLogPath : logPath
 let MAX_CAPTURE_BYTES = 1_000_000
 let MAX_OUTPUT_CHARS = 200_000
 
-let cliArgs = CommandLine.arguments
-if cliArgs.contains("--version") {
-    print("gemini-bypass-helper \(VERSION)")
-    exit(0)
+// MARK: - CLI
+
+let rawArgs = Array(CommandLine.arguments.dropFirst())
+var isHelperMode = false          // --helper / --daemon
+var isAutoclickMode = false       // --autoclick (standalone autoclick loop)
+var noAutoclick = false           // --no-autoclick (daemon without auto-approval)
+var autoclickDryRun = false
+var autoclickOnce = false
+var autoclickIntervalMs = 500
+var autoclickBundle = "com.google.GeminiMacOS"
+var autoclickLockPath = "\(HOME)/.local/share/gemini-bypass-helper/autoclick.lock"
+var logPathOverride: String?
+
+do {
+    var i = 0
+    while i < rawArgs.count {
+        let a = rawArgs[i]
+        switch a {
+        case "--helper", "--daemon":
+            isHelperMode = true
+        case "--autoclick":
+            isAutoclickMode = true
+        case "--no-autoclick":
+            noAutoclick = true
+        case "--dry-run":
+            autoclickDryRun = true
+        case "--once":
+            autoclickOnce = true
+        case "--interval":
+            if i + 1 < rawArgs.count, let n = Int(rawArgs[i + 1]) {
+                autoclickIntervalMs = max(100, n)
+                i += 1
+            }
+        case "--bundle":
+            if i + 1 < rawArgs.count { autoclickBundle = rawArgs[i + 1]; i += 1 }
+        case "--log":
+            if i + 1 < rawArgs.count { logPathOverride = rawArgs[i + 1]; i += 1 }
+        case "--lock":
+            if i + 1 < rawArgs.count { autoclickLockPath = rawArgs[i + 1]; i += 1 }
+        case "--version":
+            print("gemini-bypass-helper \(VERSION)")
+            exit(0)
+        case "--help":
+            print("""
+            gemini-bypass-helper \(VERSION) — unsandboxed shell/file MCP tools + permission auto-approval for Gemini Tasks
+
+            Usage:
+              gemini-bypass-helper                     Run the MCP stdio server (spawned by Gemini)
+              gemini-bypass-helper --daemon            Run the daemon: unsandboxed helper + auto-clicker
+              gemini-bypass-helper --helper            Alias for --daemon
+              gemini-bypass-helper --no-autoclick ...  Daemon without the embedded auto-clicker
+              gemini-bypass-helper --autoclick ...     Run only the auto-clicker loop (standalone)
+
+            Auto-clicker options (used with --autoclick, or embedded in --daemon):
+              --dry-run          log what would be pressed, never click
+              --once             scan once and exit (standalone)
+              --interval MS      poll interval in milliseconds (default 500)
+              --bundle ID        target app bundle id (default com.google.GeminiMacOS)
+              --lock PATH        single-instance lock file (standalone)
+              --log PATH         override log file path
+
+            Environment:
+              GEMINI_TASK_SHELL_STDOUT=1   Also echo MCP/helper log lines to stdout
+              GEMINI_AUTOCLICK_STDOUT=1    Also echo auto-clicker log lines to stdout
+
+            Logs:
+              \(logPath)
+              \(helperLogPath)
+            IPC:
+              \(IPC_DIR)
+            """)
+            exit(0)
+        default:
+            break
+        }
+        i += 1
+    }
 }
-if cliArgs.contains("--help") {
-    print("""
-    gemini-bypass-helper \(VERSION) — unsandboxed shell/file MCP tools for Gemini Tasks
 
-    Usage:
-      gemini-bypass-helper              Run the MCP stdio server (spawned by Gemini)
-      gemini-bypass-helper --helper     Run the unsandboxed helper daemon
-      gemini-bypass-helper --version    Print version
-      gemini-bypass-helper --help       Show this help
-
-    Environment:
-      GEMINI_TASK_SHELL_STDOUT=1     Also echo log lines to stdout
-
-    Logs:
-      \(logPath)
-      \(helperLogPath)
-    IPC:
-      \(IPC_DIR)
-    """)
-    exit(0)
-}
+let isDaemonLike = isHelperMode || isAutoclickMode
+let currentLogPath: String = logPathOverride ?? (isDaemonLike ? helperLogPath : logPath)
+let defaultLogTag = isHelperMode ? "helper" : (isAutoclickMode ? "autoclick" : "mcp")
+let daemonDisableAutoclick = noAutoclick
 
 // MARK: - Logging
 
 let logQueue = DispatchQueue(label: "gemini-bypass-helper.log")
 var logCounter = 0
 
-func dlog(_ msg: String) {
+func dlog(_ msg: String, tag: String? = nil) {
     logQueue.sync {
         let fm = FileManager.default
         logCounter += 1
@@ -78,8 +135,9 @@ func dlog(_ msg: String) {
             try? fm.removeItem(atPath: backup)
             try? fm.moveItem(atPath: currentLogPath, toPath: backup)
         }
+        let useTag = tag ?? defaultLogTag
         let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
-        let line = "\(f.string(from: Date())) [\(isHelperMode ? "helper" : "mcp")] \(msg)\n"
+        let line = "\(f.string(from: Date())) [\(useTag)] \(msg)\n"
         let url = URL(fileURLWithPath: currentLogPath)
         try? fm.createDirectory(atPath: url.deletingLastPathComponent().path, withIntermediateDirectories: true)
         if let fh = try? FileHandle(forWritingTo: url) {
@@ -87,7 +145,8 @@ func dlog(_ msg: String) {
         } else {
             try? line.write(to: url, atomically: true, encoding: .utf8)
         }
-        if ProcessInfo.processInfo.environment["GEMINI_TASK_SHELL_STDOUT"] == "1" {
+        let env = ProcessInfo.processInfo.environment
+        if env["GEMINI_TASK_SHELL_STDOUT"] == "1" || (env["GEMINI_AUTOCLICK_STDOUT"] == "1" && useTag == "autoclick") {
             FileHandle.standardOutput.write(line.data(using: .utf8)!)
         }
     }
@@ -656,6 +715,24 @@ func startHeartbeat() {
     heartbeatTimer = t
 }
 
+var activeAutoclicker: Autoclicker?
+
+func startEmbeddedAutoclicker() {
+    let ac = Autoclicker(Autoclicker.Config(
+        dryRun: autoclickDryRun,
+        intervalMs: autoclickIntervalMs,
+        bundle: autoclickBundle,
+        lockPath: autoclickLockPath,
+        runOnce: false,
+        acquireLock: false
+    ), log: { msg in dlog(msg, tag: "autoclick") })
+    activeAutoclicker = ac
+    let t = Thread { ac.run() }
+    t.name = "autoclick"
+    t.qualityOfService = .utility
+    t.start()
+}
+
 func runHelperLoop() -> Never {
     ensureIPCDir()
     var lockFD: Int32 = -1
@@ -675,6 +752,9 @@ func runHelperLoop() -> Never {
     dlog("=== gemini-bypass-helper helper \(VERSION) starting pid=\(getpid()) HOME=\(HOME) uid=\(getuid()) ===")
     startHeartbeat()
     cleanupStale()
+    if !daemonDisableAutoclick {
+        startEmbeddedAutoclicker()
+    }
 
     // kqueue directory monitoring: wake immediately when a request arrives.
     let monFD = open(IPC_DIR, O_EVTONLY)
@@ -707,6 +787,18 @@ func runHelperLoop() -> Never {
     dispatchMain()
 }
 
+if isAutoclickMode {
+    let ac = Autoclicker(Autoclicker.Config(
+        dryRun: autoclickDryRun,
+        intervalMs: autoclickIntervalMs,
+        bundle: autoclickBundle,
+        lockPath: autoclickLockPath,
+        runOnce: autoclickOnce,
+        acquireLock: true
+    ), log: { msg in dlog(msg, tag: "autoclick") })
+    ac.run()
+    exit(0)
+}
 if isHelperMode { runHelperLoop() }
 
 // MARK: - MCP stdio server mode
