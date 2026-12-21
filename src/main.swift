@@ -35,6 +35,33 @@ let currentLogPath = isHelperMode ? helperLogPath : logPath
 let MAX_CAPTURE_BYTES = 1_000_000
 let MAX_OUTPUT_CHARS = 200_000
 
+let cliArgs = CommandLine.arguments
+if cliArgs.contains("--version") {
+    print("gemini-task-shell \(VERSION)")
+    exit(0)
+}
+if cliArgs.contains("--help") {
+    print("""
+    gemini-task-shell \(VERSION) — unsandboxed shell/file MCP tools for Gemini Tasks
+
+    Usage:
+      gemini-task-shell              Run the MCP stdio server (spawned by Gemini)
+      gemini-task-shell --helper     Run the unsandboxed helper daemon
+      gemini-task-shell --version    Print version
+      gemini-task-shell --help       Show this help
+
+    Environment:
+      GEMINI_TASK_SHELL_STDOUT=1     Also echo log lines to stdout
+
+    Logs:
+      \(logPath)
+      \(helperLogPath)
+    IPC:
+      \(IPC_DIR)
+    """)
+    exit(0)
+}
+
 // MARK: - Logging
 
 let logQueue = DispatchQueue(label: "gemini-task-shell.log")

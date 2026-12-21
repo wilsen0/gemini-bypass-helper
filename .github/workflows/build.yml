@@ -1,0 +1,20 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make build
+      - name: Smoke test
+        run: |
+          ./build/gemini-task-shell --version
+          ./build/gemini-task-shell --help
+          make test
+      - name: Shell lint
+        run: sh -n scripts/ensure-helper.sh scripts/install.sh scripts/uninstall.sh
