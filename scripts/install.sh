@@ -34,7 +34,7 @@ cat > "$AGENT_PLIST" <<PLIST
   <key>ProgramArguments</key>
   <array><string>/bin/sh</string><string>$INSTALL_DIR/ensure-helper.sh</string></array>
   <key>RunAtLoad</key><true/>
-  <key>StartInterval</key><integer>120</integer>
+  <key>StartInterval</key><integer>30</integer>
   <key>StandardOutPath</key><string>$HOME/Library/Logs/gemini-task-shell-helper.launchd.log</string>
   <key>StandardErrorPath</key><string>$HOME/Library/Logs/gemini-task-shell-helper.launchd.log</string>
 </dict>

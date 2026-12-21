@@ -47,7 +47,7 @@ make install
 `make install` 会编译并：
 
 - 安装到 `~/.local/share/gemini-task-shell/`，并在 `~/.local/bin/` 建软链
-- 写入 LaunchAgent：`~/Library/LaunchAgents/com.wilsen.gemini-task-shell-helper.plist`（登录自启 + 每 120 秒检查）
+- 写入 LaunchAgent：`~/Library/LaunchAgents/com.wilsen.gemini-task-shell-helper.plist`（登录自启 + 每 30 秒检查）
 - 启动 helper（会弹出一个 Terminal 窗口，最小化即可；不要退出 Terminal.app）
 
 然后在 Gemini 里添加本地 MCP：
@@ -93,11 +93,23 @@ launchctl kickstart gui/$(id -u)/com.wilsen.gemini-task-shell-helper
 make uninstall
 ```
 
+## 性能与稳定性
+
+- **并发执行**：helper 最多并行执行 8 个工具调用；慢命令不会阻塞其它调用（实测 2 秒命令运行期间，快调用延迟仍约 30 ms）。
+- **事件驱动 IPC**：helper 用 kqueue 监听 spool 目录事件，配合 500 ms 兜底定时器，不再忙轮询；空闲 CPU 约 0.2%（原来约 1%）。
+- **快速存活检测**：helper 生命周期内持有 `helper.lock` 的独占 `flock()`，并每 1.5 秒写心跳。helper 挂掉后 MCP 端 <0.3 秒内发现：请求还没被取走就本地降级；已被取走则明确返回 `helper crashed ... outcome unknown`，避免有副作用的命令被静默重跑。
+- **单实例**：同一把锁防止重复 helper（多余实例重试 3 秒后退出）。
+- **进程组与超时**：命令用 `posix_spawn` 在独立进程组中启动，并重置信号掩码。超时/取消先发 SIGTERM，400 ms 后 SIGKILL，整棵进程树一起清理，无孤儿进程。
+- **取消**：MCP 处理 `notifications/cancelled`，helper 立即终止任务（实测取消延迟约 50 ms）；已取消的排队请求不会执行。
+- **内存/磁盘有界**：命令输出写入临时文件，只回读每条流前 1 MB（响应最多 20 万字符）；`read_file` 只读限额前缀，不把大文件整个读入内存。15 分钟前的 IPC 文件、1 小时前的临时文件会自动清理；客户端进程已消失的请求直接丢弃。
+- **健壮的 stdio**：工具调用异步处理、stdout 写入加锁、忽略 `SIGPIPE`；stdin 关闭时给在途请求短暂宽限期再取消。
+- **日志轮转**：日志超过 2 MB 自动轮转为 `.1`；LaunchAgent 每 30 秒检查 helper。
+
 ## 限制
 
 - Gemini 对 MCP 工具调用可能有超时；长驻服务请在 `run_command` 里用 `nohup ... >/dev/null 2>&1 &`
 - `osascript` 控制其他 App 首次仍可能触发 macOS 自动化授权弹窗
-- 关闭 helper 的 Terminal 窗口会杀掉 helper，LaunchAgent 会在 120 秒内（或 `launchctl kickstart`）重新拉起
+- 关闭 helper 的 Terminal 窗口会杀掉 helper，LaunchAgent 会在 30 秒内（或 `launchctl kickstart`）重新拉起
 - 在 Gemini for macOS 1.159 / macOS 26 上测试
 
 ## License

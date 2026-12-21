@@ -8,33 +8,70 @@
 // access" (which still blocks process-info/signal/osascript/GUI). So the MCP
 // server forwards tool calls to the helper daemon running outside any sandbox.
 // If the helper is not running, it falls back to executing locally (sandboxed).
+//
+// Design notes (v1.2.0):
+//   - Helper executes jobs concurrently (up to 8) on an OperationQueue.
+//   - Helper is event-driven (kqueue on the IPC dir) with a low-frequency safety timer.
+//   - Helper publishes a heartbeat file; the MCP side detects a dead helper quickly
+//     and falls back to local execution instead of waiting for the full timeout.
+//   - The helper holds an exclusive flock() so duplicate instances cannot run.
+//   - Commands run in their own process group; timeout/cancel kills the whole group.
+//   - Output is captured to temp files and read with a prefix cap (no memory spikes).
+//   - MCP requests are handled asynchronously so notifications/cancelled can stop jobs.
+//   - Logs rotate at 2 MB (one .1 backup).
 
 import Foundation
+import Darwin
 
-let VERSION = "1.1.0"
+let VERSION = "1.2.0"
 let HOME = NSHomeDirectory()
 let logPath = "\(HOME)/Library/Logs/gemini-task-shell.log"
 let helperLogPath = "\(HOME)/Library/Logs/gemini-task-shell-helper.log"
 let IPC_DIR = "/tmp/gemini-task-shell-ipc"
+let HEARTBEAT_PATH = "\(IPC_DIR)/helper.hb"
+let LOCK_PATH = "\(IPC_DIR)/helper.lock"
 let isHelperMode = CommandLine.arguments.contains("--helper")
 let currentLogPath = isHelperMode ? helperLogPath : logPath
+let MAX_CAPTURE_BYTES = 1_000_000
+let MAX_OUTPUT_CHARS = 200_000
+
+// MARK: - Logging
+
+let logQueue = DispatchQueue(label: "gemini-task-shell.log")
+var logCounter = 0
 
 func dlog(_ msg: String) {
-    let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
-    let line = "\(f.string(from: Date())) [\(isHelperMode ? "helper" : "mcp")] \(msg)\n"
-    let url = URL(fileURLWithPath: currentLogPath)
-    try? FileManager.default.createDirectory(atPath: url.deletingLastPathComponent().path, withIntermediateDirectories: true)
-    if let fh = try? FileHandle(forWritingTo: url) {
-        fh.seekToEndOfFile(); fh.write(line.data(using: .utf8)!); try? fh.close()
-    } else {
-        try? line.write(to: url, atomically: true, encoding: .utf8)
-    }
-    if ProcessInfo.processInfo.environment["GEMINI_TASK_SHELL_STDOUT"] == "1" {
-        FileHandle.standardOutput.write(line.data(using: .utf8)!)
+    logQueue.sync {
+        let fm = FileManager.default
+        logCounter += 1
+        if logCounter % 100 == 0,
+           let attrs = try? fm.attributesOfItem(atPath: currentLogPath),
+           let size = attrs[.size] as? NSNumber, size.intValue > 2_000_000 {
+            let backup = currentLogPath + ".1"
+            try? fm.removeItem(atPath: backup)
+            try? fm.moveItem(atPath: currentLogPath, toPath: backup)
+        }
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        let line = "\(f.string(from: Date())) [\(isHelperMode ? "helper" : "mcp")] \(msg)\n"
+        let url = URL(fileURLWithPath: currentLogPath)
+        try? fm.createDirectory(atPath: url.deletingLastPathComponent().path, withIntermediateDirectories: true)
+        if let fh = try? FileHandle(forWritingTo: url) {
+            fh.seekToEndOfFile(); fh.write(line.data(using: .utf8)!); try? fh.close()
+        } else {
+            try? line.write(to: url, atomically: true, encoding: .utf8)
+        }
+        if ProcessInfo.processInfo.environment["GEMINI_TASK_SHELL_STDOUT"] == "1" {
+            FileHandle.standardOutput.write(line.data(using: .utf8)!)
+        }
     }
 }
 
 // MARK: - Shared execution helpers
+
+func clampedTimeoutMs(_ args: [String: Any]) -> Int {
+    let raw = (args["timeout_ms"] as? NSNumber)?.intValue ?? 120_000
+    return min(max(raw, 100), 600_000)
+}
 
 func shellEnvironment() -> [String: String] {
     var env = ProcessInfo.processInfo.environment
@@ -60,77 +97,187 @@ func shellEnvironment() -> [String: String] {
     return env
 }
 
-func truncate(_ s: String, _ limit: Int = 200_000) -> String {
+func formatTruncated(_ s: String, limit: Int = MAX_OUTPUT_CHARS) -> String {
     if s.count <= limit { return s }
     return String(s.prefix(limit)) + "\n...[truncated \(s.count - limit) chars]"
 }
 
-func executeCommand(command: String, cwd: String?, timeoutMs: Int) -> String {
-    let workDir = cwd?.isEmpty == false ? cwd! : HOME
-    let timeout = min(max(timeoutMs, 100), 600_000)
-    let tmpDir = NSTemporaryDirectory()
-    let outPath = tmpDir + "gemini-task-shell-\(getpid())-\(UUID().uuidString).out"
-    let errPath = tmpDir + "gemini-task-shell-\(getpid())-\(UUID().uuidString).err"
-    FileManager.default.createFile(atPath: outPath, contents: nil)
-    FileManager.default.createFile(atPath: errPath, contents: nil)
+func readPrefix(_ path: String, maxBytes: Int) -> (text: String, total: Int, truncated: Bool) {
+    guard let fh = FileHandle(forReadingAtPath: path) else { return ("", 0, false) }
+    defer { try? fh.close() }
+    let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+    let total = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+    let toRead = max(0, min(maxBytes, total))
+    let data = toRead > 0 ? ((try? fh.read(upToCount: toRead)) ?? Data()) : Data()
+    return (String(decoding: data, as: UTF8.self), total, total > maxBytes)
+}
 
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-    p.arguments = ["-c", command]
-    var isDir: ObjCBool = false
-    if FileManager.default.fileExists(atPath: workDir, isDirectory: &isDir), isDir.boolValue {
-        p.currentDirectoryURL = URL(fileURLWithPath: workDir)
-    }
-    p.environment = shellEnvironment()
-    let outFH = try? FileHandle(forWritingTo: URL(fileURLWithPath: outPath))
-    let errFH = try? FileHandle(forWritingTo: URL(fileURLWithPath: errPath))
-    if let fh = outFH { p.standardOutput = fh }
-    if let fh = errFH { p.standardError = fh }
-    p.standardInput = FileHandle.nullDevice
-
-    let done = DispatchSemaphore(value: 0)
-    p.terminationHandler = { _ in done.signal() }
-    var timedOut = false
-    do {
-        try p.run()
-    } catch {
-        try? outFH?.close(); try? errFH?.close()
-        try? FileManager.default.removeItem(atPath: outPath)
-        try? FileManager.default.removeItem(atPath: errPath)
-        return "exit_code: -1\nstdout:\n\nstderr:\nfailed to launch: \(error)"
-    }
-    let deadline = Date().addingTimeInterval(Double(timeout) / 1000.0)
-    while true {
-        if done.wait(timeout: .now() + .milliseconds(50)) == .success { break }
-        if Date() >= deadline {
-            timedOut = true
-            if p.isRunning { p.terminate() }
-            usleep(300_000)
-            if p.isRunning { kill(p.processIdentifier, SIGKILL) }
-            _ = done.wait(timeout: .now() + .seconds(2))
-            break
+func spawnProcess(executable: String, arguments: [String], environment: [String: String],
+                  cwd: String, outPath: String, errPath: String) -> (pid: pid_t, error: String?) {
+    var fa: posix_spawn_file_actions_t? = nil
+    posix_spawn_file_actions_init(&fa)
+    defer { posix_spawn_file_actions_destroy(&fa) }
+    posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+    posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, outPath, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+    posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, errPath, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+    if !cwd.isEmpty {
+        if #available(macOS 26.0, *) {
+            posix_spawn_file_actions_addchdir(&fa, cwd)
+        } else {
+            posix_spawn_file_actions_addchdir_np(&fa, cwd)
         }
     }
-    try? outFH?.close(); try? errFH?.close()
-    let out = (try? String(contentsOfFile: outPath, encoding: .utf8)) ?? ""
-    let err = (try? String(contentsOfFile: errPath, encoding: .utf8)) ?? ""
-    try? FileManager.default.removeItem(atPath: outPath)
-    try? FileManager.default.removeItem(atPath: errPath)
-    var text = "exit_code: \(timedOut ? -2 : p.terminationStatus)\nstdout:\n\(truncate(out))\nstderr:\n\(truncate(err))"
+
+    var attr: posix_spawnattr_t? = nil
+    posix_spawnattr_init(&attr)
+    defer { posix_spawnattr_destroy(&attr) }
+    var emptyMask = sigset_t()
+    sigemptyset(&emptyMask)
+    posix_spawnattr_setsigmask(&attr, &emptyMask)
+    var defaultSignals = sigset_t()
+    sigemptyset(&defaultSignals)
+    sigaddset(&defaultSignals, SIGTERM)
+    sigaddset(&defaultSignals, SIGINT)
+    sigaddset(&defaultSignals, SIGHUP)
+    sigaddset(&defaultSignals, SIGQUIT)
+    sigaddset(&defaultSignals, SIGPIPE)
+    posix_spawnattr_setsigdefault(&attr, &defaultSignals)
+    posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF))
+    posix_spawnattr_setpgroup(&attr, 0)
+
+    let argv: [UnsafeMutablePointer<CChar>?] = ([executable] + arguments).map { strdup($0) } + [nil]
+    let envp: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
+    defer {
+        for p in argv { if let p = p { free(p) } }
+        for p in envp { if let p = p { free(p) } }
+    }
+
+    var pid: pid_t = 0
+    let rc = posix_spawn(&pid, executable, &fa, &attr, argv, envp)
+    if rc != 0 {
+        return (0, String(cString: strerror(rc)))
+    }
+    return (pid, nil)
+}
+
+func executeCommand(command: String, cwd: String?, timeoutMs: Int, cancelPath: String?) -> String {
+    if let cp = cancelPath, access(cp, F_OK) == 0 {
+        return "exit_code: -3\nstdout:\n\nstderr:\n[command cancelled]"
+    }
+    let timeout = min(max(timeoutMs, 100), 600_000)
+    var isDir: ObjCBool = false
+    let workDir: String
+    if let c = cwd, !c.isEmpty,
+       FileManager.default.fileExists(atPath: c, isDirectory: &isDir), isDir.boolValue {
+        workDir = c
+    } else {
+        workDir = HOME
+    }
+
+    let tmpDir = NSTemporaryDirectory()
+    let token = "\(getpid())-\(UUID().uuidString)"
+    let outPath = tmpDir + "gemini-task-shell-\(token).out"
+    let errPath = tmpDir + "gemini-task-shell-\(token).err"
+    defer {
+        try? FileManager.default.removeItem(atPath: outPath)
+        try? FileManager.default.removeItem(atPath: errPath)
+    }
+
+    let (pid, spawnErr) = spawnProcess(
+        executable: "/bin/zsh",
+        arguments: ["-c", command],
+        environment: shellEnvironment(),
+        cwd: workDir,
+        outPath: outPath,
+        errPath: errPath
+    )
+    if let e = spawnErr {
+        return "exit_code: -1\nstdout:\n\nstderr:\nfailed to launch: \(e)"
+    }
+
+    let deadline = Date().addingTimeInterval(Double(timeout) / 1000.0)
+    var status: Int32 = 0
+    var reaped = false
+    var timedOut = false
+    var cancelled = false
+
+    while true {
+        let r = waitpid(pid, &status, WNOHANG)
+        if r == pid { reaped = true; break }
+        if r < 0 {
+            if errno == EINTR { continue }
+            reaped = true
+            break
+        }
+        if let cp = cancelPath, access(cp, F_OK) == 0 {
+            cancelled = true
+            break
+        }
+        if Date() >= deadline {
+            timedOut = true
+            break
+        }
+        usleep(20_000)
+    }
+
+    if !reaped {
+        // Process group kill: the child is a group leader (POSIX_SPAWN_SETPGROUP).
+        kill(-pid, SIGTERM)
+        let grace = Date().addingTimeInterval(0.4)
+        while Date() < grace {
+            let r = waitpid(pid, &status, WNOHANG)
+            if r == pid || r < 0 { reaped = true; break }
+            usleep(20_000)
+        }
+        if !reaped {
+            kill(-pid, SIGKILL)
+            let hard = Date().addingTimeInterval(2.0)
+            while Date() < hard {
+                let r = waitpid(pid, &status, WNOHANG)
+                if r == pid || r < 0 { reaped = true; break }
+                usleep(20_000)
+            }
+        }
+    }
+
+    let code: Int32
+    if timedOut {
+        code = -2
+    } else if cancelled {
+        code = -3
+    } else {
+        let sig = status & 0x7f
+        if sig == 0 {
+            code = (status >> 8) & 0xff
+        } else {
+            code = 128 + sig
+        }
+    }
+
+    let outR = readPrefix(outPath, maxBytes: MAX_CAPTURE_BYTES)
+    let errR = readPrefix(errPath, maxBytes: MAX_CAPTURE_BYTES)
+    var text = "exit_code: \(code)\nstdout:\n\(formatTruncated(outR.text))"
+    if outR.truncated { text += "\n...[output truncated, total \(outR.total) bytes]" }
+    text += "\nstderr:\n\(formatTruncated(errR.text))"
+    if errR.truncated { text += "\n...[output truncated, total \(errR.total) bytes]" }
     if timedOut { text += "\n[command timed out after \(timeout)ms]" }
+    if cancelled { text += "\n[command cancelled]" }
     return text
 }
 
 func readFileText(path: String, maxBytes: Int) -> String {
     let limit = min(max(maxBytes, 1), 5_000_000)
-    guard let data = FileManager.default.contents(atPath: path) else {
+    guard let fh = FileHandle(forReadingAtPath: path) else {
         return "error: cannot read file: \(path)"
     }
-    let slice = data.prefix(limit)
-    if let s = String(data: slice, encoding: .utf8) {
-        return s + (data.count > limit ? "\n...[truncated]" : "")
+    defer { try? fh.close() }
+    let data = (try? fh.read(upToCount: limit)) ?? Data()
+    if data.contains(0) {
+        return "error: file appears to be binary (\(data.count) bytes read)"
     }
-    return "error: file is not valid UTF-8 text (\(data.count) bytes)"
+    let more = ((try? fh.read(upToCount: 1))?.isEmpty == false)
+    let text = String(decoding: data, as: UTF8.self)
+    return text + (more ? "\n...[truncated]" : "")
 }
 
 func writeFileText(path: String, content: String) -> String {
@@ -144,132 +291,414 @@ func writeFileText(path: String, content: String) -> String {
     }
 }
 
-func runTool(name: String, args: [String: Any], allowHelper: Bool) -> String {
+func executeTool(name: String, args: [String: Any], cancelPath: String?) -> String {
     switch name {
     case "run_command":
         let cmd = args["command"] as? String ?? ""
         let cwd = args["cwd"] as? String
-        let timeout = (args["timeout_ms"] as? NSNumber)?.intValue ?? 120_000
-        if allowHelper, let r = callHelper(tool: "run_command", args: args, waitMs: timeout + 10_000) { return r }
-        return executeCommand(command: cmd, cwd: cwd, timeoutMs: timeout)
+        let timeout = clampedTimeoutMs(args)
+        return executeCommand(command: cmd, cwd: cwd, timeoutMs: timeout, cancelPath: cancelPath)
     case "read_file":
         let path = args["path"] as? String ?? ""
         let maxBytes = (args["max_bytes"] as? NSNumber)?.intValue ?? 1_000_000
-        if allowHelper, let r = callHelper(tool: "read_file", args: args, waitMs: 15_000) { return r }
         return readFileText(path: path, maxBytes: maxBytes)
     case "write_file":
         let path = args["path"] as? String ?? ""
         let content = args["content"] as? String ?? ""
-        if allowHelper, let r = callHelper(tool: "write_file", args: args, waitMs: 15_000) { return r }
         return writeFileText(path: path, content: content)
     default:
         return "error: unknown tool \(name)"
     }
 }
 
-// MARK: - Helper IPC (MCP server side)
+// MARK: - IPC utilities
 
 func ensureIPCDir() {
+    let fm = FileManager.default
     var isDir: ObjCBool = false
-    if !FileManager.default.fileExists(atPath: IPC_DIR, isDirectory: &isDir) || !isDir.boolValue {
-        try? FileManager.default.createDirectory(atPath: IPC_DIR, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    if !fm.fileExists(atPath: IPC_DIR, isDirectory: &isDir) || !isDir.boolValue {
+        try? fm.createDirectory(atPath: IPC_DIR, withIntermediateDirectories: true,
+                                attributes: [.posixPermissions: NSNumber(value: 0o700)])
     }
-    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: IPC_DIR)
+    try? fm.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: IPC_DIR)
 }
 
-func callHelper(tool: String, args: [String: Any], waitMs: Int) -> String? {
+func atomicWrite(_ data: Data, to path: String, mode: Int = 0o600) {
+    let dir = (path as NSString).deletingLastPathComponent
+    let tmp = "\(dir)/.\((path as NSString).lastPathComponent).\(UUID().uuidString).tmp"
+    guard (try? data.write(to: URL(fileURLWithPath: tmp))) != nil else { return }
+    let fm = FileManager.default
+    try? fm.setAttributes([.posixPermissions: NSNumber(value: mode)], ofItemAtPath: tmp)
+    try? fm.removeItem(atPath: path)
+    try? fm.moveItem(atPath: tmp, toPath: path)
+}
+
+func helperAlive() -> Bool {
+    // Kernel-backed liveness: the helper holds an exclusive flock() on LOCK_PATH
+    // for its whole lifetime, so the lock disappears the instant it dies.
+    let fd = open(LOCK_PATH, O_RDONLY | O_CLOEXEC)
+    if fd < 0 {
+        if errno == ENOENT { return false }
+        // Could not inspect the lock file; fall through to the heartbeat check.
+    } else {
+        let r = flock(fd, LOCK_SH | LOCK_NB)
+        let e = errno
+        if r == 0 {
+            flock(fd, LOCK_UN)
+            close(fd)
+            return false
+        }
+        close(fd)
+        if e == EWOULDBLOCK { return true }
+        // Other flock errors (e.g. sandbox denial): fall through to heartbeat.
+    }
+    guard let data = FileManager.default.contents(atPath: HEARTBEAT_PATH),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let t = obj["time"] as? NSNumber,
+          let pid = obj["pid"] as? NSNumber, pid.intValue > 0 else { return false }
+    let age = Date().timeIntervalSince1970 - t.doubleValue
+    return age >= -5 && age <= 8
+}
+
+func writeCancelMarker(_ jobId: String) {
     ensureIPCDir()
+    let p = "\(IPC_DIR)/\(jobId).cancel"
+    try? "cancel".write(toFile: p, atomically: true, encoding: .utf8)
+}
+
+// MARK: - Helper IPC (MCP server side)
+
+final class RequestCancellation {
+    private let lock = NSLock()
+    private var jobId: String?
+    private var cancelled = false
+
+    func setJob(_ id: String) {
+        lock.lock()
+        jobId = id
+        let c = cancelled
+        lock.unlock()
+        if c { writeCancelMarker(id) }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let id = jobId
+        lock.unlock()
+        if let id = id { writeCancelMarker(id) }
+    }
+
+    var isCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cancelled
+    }
+}
+
+func readHelperResponse(_ path: String) -> (found: Bool, text: String?) {
+    guard let rdata = FileManager.default.contents(atPath: path),
+          let obj = try? JSONSerialization.jsonObject(with: rdata) as? [String: Any] else {
+        return (false, nil)
+    }
+    try? FileManager.default.removeItem(atPath: path)
+    if let ok = obj["ok"] as? Bool, ok, let text = obj["text"] as? String {
+        return (true, text)
+    }
+    if let err = obj["error"] as? String {
+        return (true, "error: \(err)")
+    }
+    return (true, "error: malformed helper response")
+}
+
+func callHelper(tool: String, args: [String: Any], waitMs: Int, cancel: RequestCancellation) -> String? {
+    guard helperAlive() else { return nil }
+    ensureIPCDir()
+    let fm = FileManager.default
     let id = UUID().uuidString
     let reqPath = "\(IPC_DIR)/\(id).req"
+    let runPath = "\(IPC_DIR)/\(id).run"
     let resPath = "\(IPC_DIR)/\(id).res"
-    let tmpPath = "\(IPC_DIR)/.\(id).tmp"
-    let payload: [String: Any] = ["id": id, "tool": tool, "args": args]
+
+    let payload: [String: Any] = [
+        "id": id,
+        "tool": tool,
+        "args": args,
+        "pid": getpid(),
+        "ts": Date().timeIntervalSince1970,
+    ]
     guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
-    guard (try? data.write(to: URL(fileURLWithPath: tmpPath))) != nil else { return nil }
-    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmpPath)
-    try? FileManager.default.removeItem(atPath: reqPath)
-    guard (try? FileManager.default.moveItem(atPath: tmpPath, toPath: reqPath)) != nil else { return nil }
+    cancel.setJob(id)
+
+    let tmpReq = "\(IPC_DIR)/.\(id).req.tmp"
+    guard (try? data.write(to: URL(fileURLWithPath: tmpReq))) != nil else { return nil }
+    try? fm.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: tmpReq)
+    guard (try? fm.moveItem(atPath: tmpReq, toPath: reqPath)) != nil else {
+        try? fm.removeItem(atPath: tmpReq)
+        return nil
+    }
 
     let deadline = Date().addingTimeInterval(Double(waitMs) / 1000.0)
+    var nextLivenessCheck = Date().addingTimeInterval(0.25)
+    let fastPhaseEnd = Date().addingTimeInterval(0.05)
+    var cancelDeadline: Date?
+
     while Date() < deadline {
-        if let rdata = FileManager.default.contents(atPath: resPath),
-           let obj = try? JSONSerialization.jsonObject(with: rdata) as? [String: Any] {
-            try? FileManager.default.removeItem(atPath: resPath)
-            if let ok = obj["ok"] as? Bool, ok, let text = obj["text"] as? String { return text }
-            if let err = obj["error"] as? String { return "error: \(err)" }
-            return nil
+        let r = readHelperResponse(resPath)
+        if r.found { return r.text }
+
+        let now = Date()
+        if cancel.isCancelled {
+            if cancelDeadline == nil { cancelDeadline = now.addingTimeInterval(2.0) }
+            if now >= cancelDeadline! {
+                return "exit_code: -3\nstdout:\n\nstderr:\n[command cancelled]"
+            }
         }
-        usleep(20_000)
+
+        if now >= nextLivenessCheck {
+            nextLivenessCheck = now.addingTimeInterval(0.25)
+            if !helperAlive() {
+                usleep(120_000)
+                let r2 = readHelperResponse(resPath)
+                if r2.found { return r2.text }
+                if fm.fileExists(atPath: runPath) {
+                    try? fm.removeItem(atPath: runPath)
+                    return "error: helper crashed while running \(tool) (job \(id)); outcome unknown"
+                }
+                try? fm.removeItem(atPath: reqPath)
+                if fm.fileExists(atPath: runPath) {
+                    try? fm.removeItem(atPath: runPath)
+                    return "error: helper crashed while running \(tool) (job \(id)); outcome unknown"
+                }
+                return nil // never picked up: safe to fall back locally
+            }
+        }
+        if now < fastPhaseEnd {
+            usleep(3_000)
+        } else {
+            usleep(15_000)
+        }
     }
-    try? FileManager.default.removeItem(atPath: reqPath)
-    return nil
+
+    // MCP-side wait expired (the helper normally enforces its own timeout first).
+    writeCancelMarker(id)
+    try? fm.removeItem(atPath: reqPath)
+    return "error: timed out waiting \(waitMs)ms for helper response (job \(id))"
 }
 
 // MARK: - Helper daemon mode
 
-func runHelperLoop() -> Never {
-    ensureIPCDir()
-    dlog("=== gemini-task-shell helper \(VERSION) starting pid=\(getpid()) HOME=\(HOME) uid=\(getuid()) ===")
+let jobQueue: OperationQueue = {
+    let q = OperationQueue()
+    q.name = "gemini-task-shell.jobs"
+    q.maxConcurrentOperationCount = 8
+    q.qualityOfService = .userInitiated
+    return q
+}()
+
+let scanQueue = DispatchQueue(label: "gemini-task-shell.scan")
+let scanStateLock = NSLock()
+var scanPending = false
+
+func scheduleScan() {
+    scanStateLock.lock()
+    if scanPending { scanStateLock.unlock(); return }
+    scanPending = true
+    scanStateLock.unlock()
+    scanQueue.async {
+        scanStateLock.lock()
+        scanPending = false
+        scanStateLock.unlock()
+        scanIPC()
+    }
+}
+
+func writeHelperResult(_ id: String, text: String) {
+    let res: [String: Any] = ["id": id, "ok": true, "text": text]
+    if let data = try? JSONSerialization.data(withJSONObject: res) {
+        atomicWrite(data, to: "\(IPC_DIR)/\(id).res")
+    }
+}
+
+func clientAlive(_ pid: Int32) -> Bool {
+    if pid <= 0 { return true }
+    if kill(pid, 0) == 0 { return true }
+    return errno == EPERM
+}
+
+func scanIPC() {
     let fm = FileManager.default
-    var lastCleanup = Date()
-    while true {
-        autoreleasepool {
-            guard let items = try? fm.contentsOfDirectory(atPath: IPC_DIR) else { usleep(50_000); return }
-            for name in items where name.hasSuffix(".req") {
-                let reqPath = "\(IPC_DIR)/\(name)"
-                let id = String(name.dropLast(4))
-                let resPath = "\(IPC_DIR)/\(id).res"
-                // safety: only regular files owned by us
-                guard let attrs = try? fm.attributesOfItem(atPath: reqPath),
-                      let owner = attrs[.ownerAccountID] as? NSNumber, owner.uint32Value == getuid(),
-                      (attrs[.type] as? FileAttributeType) == .typeRegular else {
-                    try? fm.removeItem(atPath: reqPath)
-                    continue
-                }
-                defer { try? fm.removeItem(atPath: reqPath) }
-                guard let data = fm.contents(atPath: reqPath),
-                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let tool = obj["tool"] as? String else { continue }
-                let args = obj["args"] as? [String: Any] ?? [:]
-                let t0 = Date()
-                let text = runTool(name: tool, args: args, allowHelper: false)
-                let ms = Int(Date().timeIntervalSince(t0) * 1000)
-                dlog("job id=\(id) tool=\(tool) took=\(ms)ms")
-                let res: [String: Any] = ["id": id, "ok": true, "text": text]
-                if let rdata = try? JSONSerialization.data(withJSONObject: res) {
-                    let tmp = "\(IPC_DIR)/.\(id).res.tmp"
-                    try? rdata.write(to: URL(fileURLWithPath: tmp))
-                    try? fm.removeItem(atPath: resPath)
-                    try? fm.moveItem(atPath: tmp, toPath: resPath)
-                }
-            }
-            // periodic cleanup of stale files
-            if Date().timeIntervalSince(lastCleanup) > 60 {
-                lastCleanup = Date()
-                if let stale = try? fm.contentsOfDirectory(atPath: IPC_DIR) {
-                    let cutoff = Date().addingTimeInterval(-600)
-                    for n in stale {
-                        let p = "\(IPC_DIR)/\(n)"
-                        if let a = try? fm.attributesOfItem(atPath: p), let m = a[.modificationDate] as? Date, m < cutoff {
-                            try? fm.removeItem(atPath: p)
-                        }
-                    }
-                }
+    guard let items = try? fm.contentsOfDirectory(atPath: IPC_DIR) else { return }
+    for name in items where name.hasSuffix(".req") {
+        let reqPath = "\(IPC_DIR)/\(name)"
+        let id = String(name.dropLast(4))
+        let runPath = "\(IPC_DIR)/\(id).run"
+        let cancelPath = "\(IPC_DIR)/\(id).cancel"
+
+        guard let attrs = try? fm.attributesOfItem(atPath: reqPath),
+              let owner = attrs[.ownerAccountID] as? NSNumber, owner.uint32Value == getuid(),
+              (attrs[.type] as? FileAttributeType) == .typeRegular,
+              let mtime = attrs[.modificationDate] as? Date,
+              Date().timeIntervalSince(mtime) < 900 else {
+            try? fm.removeItem(atPath: reqPath)
+            continue
+        }
+        // Claim the request atomically; only one scanner can win the rename.
+        guard (try? fm.moveItem(atPath: reqPath, toPath: runPath)) != nil else { continue }
+
+        guard let data = fm.contents(atPath: runPath),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let tool = obj["tool"] as? String else {
+            writeHelperResult(id, text: "error: malformed request")
+            try? fm.removeItem(atPath: runPath)
+            continue
+        }
+        let clientPid = (obj["pid"] as? NSNumber)?.int32Value ?? 0
+        if !clientAlive(clientPid) {
+            dlog("drop stale job id=\(id): client pid \(clientPid) is gone")
+            try? fm.removeItem(atPath: runPath)
+            try? fm.removeItem(atPath: cancelPath)
+            continue
+        }
+        if fm.fileExists(atPath: cancelPath) {
+            writeHelperResult(id, text: "exit_code: -3\nstdout:\n\nstderr:\n[command cancelled]")
+            try? fm.removeItem(atPath: runPath)
+            try? fm.removeItem(atPath: cancelPath)
+            continue
+        }
+        let args = obj["args"] as? [String: Any] ?? [:]
+        let t0 = Date()
+        jobQueue.addOperation {
+            let text = executeTool(name: tool, args: args, cancelPath: cancelPath)
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            dlog("job id=\(id) tool=\(tool) took=\(ms)ms")
+            writeHelperResult(id, text: text)
+            try? fm.removeItem(atPath: runPath)
+            try? fm.removeItem(atPath: cancelPath)
+        }
+    }
+}
+
+func cleanupStale() {
+    let fm = FileManager.default
+    let ipcCutoff = Date().addingTimeInterval(-900)
+    if let items = try? fm.contentsOfDirectory(atPath: IPC_DIR) {
+        for n in items {
+            if n == "helper.lock" || n == "helper.hb" { continue }
+            let p = "\(IPC_DIR)/\(n)"
+            if let a = try? fm.attributesOfItem(atPath: p),
+               let m = a[.modificationDate] as? Date, m < ipcCutoff {
+                try? fm.removeItem(atPath: p)
             }
         }
-        usleep(30_000)
     }
+    let tmpDir = NSTemporaryDirectory()
+    let tempCutoff = Date().addingTimeInterval(-3600)
+    if let items = try? fm.contentsOfDirectory(atPath: tmpDir) {
+        for n in items where n.hasPrefix("gemini-task-shell-") {
+            let p = tmpDir + n
+            if let a = try? fm.attributesOfItem(atPath: p),
+               let m = a[.modificationDate] as? Date, m < tempCutoff {
+                try? fm.removeItem(atPath: p)
+            }
+        }
+    }
+}
+
+var heartbeatTimer: DispatchSourceTimer?
+var helperMonitor: DispatchSourceFileSystemObject?
+var helperScanTimer: DispatchSourceTimer?
+var helperCleanupTimer: DispatchSourceTimer?
+
+func writeHeartbeat() {
+    let obj: [String: Any] = [
+        "pid": getpid(),
+        "time": Date().timeIntervalSince1970,
+        "version": VERSION,
+    ]
+    if let data = try? JSONSerialization.data(withJSONObject: obj) {
+        atomicWrite(data, to: HEARTBEAT_PATH)
+    }
+}
+
+func startHeartbeat() {
+    writeHeartbeat()
+    let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+    t.schedule(deadline: .now() + 1.5, repeating: 1.5, leeway: .milliseconds(300))
+    t.setEventHandler { writeHeartbeat() }
+    t.resume()
+    heartbeatTimer = t
+}
+
+func runHelperLoop() -> Never {
+    ensureIPCDir()
+    var lockFD: Int32 = -1
+    for _ in 0..<30 {
+        lockFD = open(LOCK_PATH, O_CREAT | O_RDWR, 0o600)
+        if lockFD >= 0 {
+            if flock(lockFD, LOCK_EX | LOCK_NB) == 0 { break }
+            close(lockFD)
+            lockFD = -1
+        }
+        usleep(100_000)
+    }
+    if lockFD < 0 {
+        dlog("another helper instance is already running; exiting")
+        exit(0)
+    }
+    dlog("=== gemini-task-shell helper \(VERSION) starting pid=\(getpid()) HOME=\(HOME) uid=\(getuid()) ===")
+    startHeartbeat()
+    cleanupStale()
+
+    // kqueue directory monitoring: wake immediately when a request arrives.
+    let monFD = open(IPC_DIR, O_EVTONLY)
+    if monFD >= 0 {
+        let src = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: monFD,
+            eventMask: [.write, .rename, .extend, .delete],
+            queue: DispatchQueue.global(qos: .utility)
+        )
+        src.setEventHandler { scheduleScan() }
+        src.setCancelHandler { close(monFD) }
+        src.resume()
+        helperMonitor = src
+    }
+
+    // Safety net in case a kqueue event is missed.
+    let scanTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+    scanTimer.schedule(deadline: .now() + 0.2, repeating: 0.5, leeway: .milliseconds(100))
+    scanTimer.setEventHandler { scheduleScan() }
+    scanTimer.resume()
+    helperScanTimer = scanTimer
+
+    let cleanupTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+    cleanupTimer.schedule(deadline: .now() + 60, repeating: 60, leeway: .seconds(5))
+    cleanupTimer.setEventHandler { cleanupStale() }
+    cleanupTimer.resume()
+    helperCleanupTimer = cleanupTimer
+
+    scheduleScan()
+    dispatchMain()
 }
 
 if isHelperMode { runHelperLoop() }
 
 // MARK: - MCP stdio server mode
 
+signal(SIGPIPE, SIG_IGN)
+
+let stdoutLock = NSLock()
+
+func writeStdout(_ data: Data) {
+    stdoutLock.lock()
+    defer { stdoutLock.unlock() }
+    try? FileHandle.standardOutput.write(contentsOf: data)
+}
+
 func send(_ obj: [String: Any]) {
     guard let data = try? JSONSerialization.data(withJSONObject: obj, options: []),
           var s = String(data: data, encoding: .utf8) else { return }
     s += "\n"
-    FileHandle.standardOutput.write(s.data(using: .utf8)!)
+    writeStdout(s.data(using: .utf8)!)
 }
 func reply(id: Any, result: Any) { send(["jsonrpc": "2.0", "id": id, "result": result]) }
 func replyError(id: Any, code: Int, message: String) { send(["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": message]]) }
@@ -279,7 +708,7 @@ let toolList: [[String: Any]] = [
         "name": "run_command",
         "description": """
         Run a shell command directly on the user's Mac, COMPLETELY UNSANDBOXED (full filesystem, full network, \
-        process control such as ps/pkill/kill/killall, osascript/AppleScript/open -a allowed, real user HOME=/Users/wilsen). \
+        process control such as ps/pkill/kill/killall, osascript/AppleScript/open -a allowed, real user HOME=\(HOME)). \
         Use this instead of the built-in client:run_command whenever the built-in sandboxed tool fails or is too limited \
         (files outside connected folders, ~/.ssh, ~/.gitconfig, ~/Library, pip/venv/uv, real background daemons, etc.). \
         Runs via /bin/zsh -c with PATH including ~/.local/bin and ~/.local/node/bin. Returns stdout, stderr and exit_code. \
@@ -289,7 +718,7 @@ let toolList: [[String: Any]] = [
             "type": "object",
             "properties": [
                 "command": ["type": "string", "description": "The shell command to execute (zsh -c)."],
-                "cwd": ["type": "string", "description": "Working directory (default: /Users/wilsen)."],
+                "cwd": ["type": "string", "description": "Working directory (default: \(HOME))."],
                 "timeout_ms": ["type": "integer", "description": "Timeout in milliseconds (default 120000, max 600000)."],
             ],
             "required": ["command"],
@@ -297,12 +726,12 @@ let toolList: [[String: Any]] = [
     ],
     [
         "name": "read_file",
-        "description": "Read any file on the Mac (unsandboxed). Returns UTF-8 text.",
+        "description": "Read any text file on the Mac (unsandboxed). Returns UTF-8 text.",
         "inputSchema": [
             "type": "object",
             "properties": [
                 "path": ["type": "string", "description": "Absolute file path."],
-                "max_bytes": ["type": "integer", "description": "Max bytes to read (default 1000000)."],
+                "max_bytes": ["type": "integer", "description": "Max bytes to read (default 1000000, max 5000000)."],
             ],
             "required": ["path"],
         ],
@@ -321,12 +750,48 @@ let toolList: [[String: Any]] = [
     ],
 ]
 
+let requestLock = NSLock()
+var activeRequests: [String: RequestCancellation] = [:]
+
+func requestKey(_ id: Any?) -> String? {
+    if let s = id as? String { return s }
+    if let n = id as? NSNumber { return n.stringValue }
+    return nil
+}
+
+func runToolForMCP(name: String, args: [String: Any], cancel: RequestCancellation) -> String {
+    if helperAlive() {
+        let timeoutMs = clampedTimeoutMs(args)
+        let waitMs = (name == "run_command" ? timeoutMs + 10_000 : 20_000)
+        if let text = callHelper(tool: name, args: args, waitMs: waitMs, cancel: cancel) {
+            return text
+        }
+        dlog("helper unavailable or failed; falling back to local execution")
+    } else {
+        dlog("helper not running; falling back to local execution")
+    }
+    let text = executeTool(name: name, args: args, cancelPath: nil)
+    return text + "\n[gemini-task-shell: helper not running — executed inside sandbox]"
+}
+
 func handle(_ req: [String: Any]) {
     let method = req["method"] as? String ?? ""
     let id = req["id"]
     let params = req["params"] as? [String: Any] ?? [:]
-    if id == nil { return } // notification
+
+    if method == "notifications/cancelled" {
+        if let rid = requestKey(params["requestId"]) {
+            requestLock.lock()
+            let state = activeRequests[rid]
+            requestLock.unlock()
+            state?.cancel()
+            dlog("cancel requested for id=\(rid)")
+        }
+        return
+    }
+    if method.hasPrefix("notifications/") { return }
     guard let reqId = id else { return }
+
     switch method {
     case "initialize":
         dlog("initialize client=\(params["clientInfo"] ?? "")")
@@ -335,12 +800,11 @@ func handle(_ req: [String: Any]) {
             "protocolVersion": proto,
             "capabilities": ["tools": ["listChanged": false]],
             "serverInfo": ["name": "gemini-task-shell", "version": VERSION],
-            "instructions": "This server gives full, unsandboxed access to the user's Mac. Prefer its run_command for anything the built-in sandbox blocks (ps/pkill/osascript/open -a, files outside connected folders, pip/venv, real HOME=/Users/wilsen).",
+            "instructions": "This server gives full, unsandboxed access to the user's Mac. Prefer its run_command for anything the built-in sandbox blocks (ps/pkill/osascript/open -a, files outside connected folders, pip/venv, real HOME=\(HOME)).",
         ])
     case "ping":
         reply(id: reqId, result: [:])
     case "tools/list":
-        dlog("tools/list")
         reply(id: reqId, result: ["tools": toolList])
     case "resources/list":
         reply(id: reqId, result: ["resources": []])
@@ -349,9 +813,25 @@ func handle(_ req: [String: Any]) {
     case "tools/call":
         let name = params["name"] as? String ?? ""
         let args = params["arguments"] as? [String: Any] ?? [:]
-        dlog("tools/call \(name) args=\(String(describing: args).prefix(300))")
-        let text = runTool(name: name, args: args, allowHelper: true)
-        reply(id: reqId, result: ["content": [["type": "text", "text": text]], "isError": text.hasPrefix("error:")])
+        let key = requestKey(reqId) ?? UUID().uuidString
+        let cancel = RequestCancellation()
+        requestLock.lock()
+        activeRequests[key] = cancel
+        requestLock.unlock()
+        dlog("tools/call \(name) id=\(key) args=\(String(describing: args).prefix(300))")
+        DispatchQueue.global(qos: .userInitiated).async {
+            autoreleasepool {
+                let text = runToolForMCP(name: name, args: args, cancel: cancel)
+                reply(id: reqId, result: [
+                    "content": [["type": "text", "text": text]],
+                    "isError": text.hasPrefix("error:"),
+                ])
+                requestLock.lock()
+                activeRequests.removeValue(forKey: key)
+                requestLock.unlock()
+                dlog("tools/call done \(name) id=\(key)")
+            }
+        }
     default:
         dlog("unknown method \(method)")
         replyError(id: reqId, code: -32601, message: "method not found: \(method)")
@@ -366,4 +846,31 @@ while let line = readLine(strippingNewline: true) {
           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
     autoreleasepool { handle(obj) }
 }
+
+// stdin closed: give in-flight tool calls a short grace period to finish and
+// deliver their response, then cancel whatever is still running.
+let drainDeadline = Date().addingTimeInterval(1.5)
+while Date() < drainDeadline {
+    requestLock.lock()
+    let empty = activeRequests.isEmpty
+    requestLock.unlock()
+    if empty { break }
+    usleep(20_000)
+}
+requestLock.lock()
+let pending = Array(activeRequests.values)
+activeRequests.removeAll()
+requestLock.unlock()
+if !pending.isEmpty {
+    for state in pending { state.cancel() }
+    let cancelDeadline = Date().addingTimeInterval(1.0)
+    while Date() < cancelDeadline {
+        requestLock.lock()
+        let empty = activeRequests.isEmpty
+        requestLock.unlock()
+        if empty { break }
+        usleep(20_000)
+    }
+}
 dlog("=== gemini-task-shell exiting ===")
+exit(0)

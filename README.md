@@ -57,7 +57,7 @@ make install
 
 - installs to `~/.local/share/gemini-task-shell/` (plus symlinks in `~/.local/bin/`)
 - writes LaunchAgent `~/Library/LaunchAgents/com.wilsen.gemini-task-shell-helper.plist`
-  which starts the helper at login and checks every 120 s that it is alive
+  which starts the helper at login and checks every 30 s that it is alive
 - starts the helper (a Terminal window appears; minimise it — keep Terminal.app running)
 
 Then add the MCP server in Gemini:
@@ -112,6 +112,18 @@ atomically renamed `*.req` JSON files; the helper only accepts regular files
 owned by the current uid and never follows symlinks. Requests/responses are
 deleted after use; stale files older than 10 minutes are cleaned up.
 
+## Performance & stability
+
+- **Concurrent jobs**: the helper runs up to 8 tool calls in parallel; a slow command no longer blocks other calls (fast call latency stays ~30 ms while a 2 s command runs).
+- **Event-driven IPC**: the helper wakes on kqueue events on the spool directory with a 500 ms safety timer instead of busy-polling; idle CPU is ~0.2% (previously ~1%).
+- **Fast liveness detection**: the helper holds an exclusive `flock()` on `helper.lock` and writes a heartbeat every 1.5 s. When the helper dies, the MCP side notices in <0.3 s: it falls back locally if the request was never claimed, or reports `helper crashed ... outcome unknown` instead of silently running a side-effecting command twice.
+- **Single instance**: the same lock prevents duplicate helpers (extra instances retry for 3 s and exit).
+- **Process-group isolation & timeout**: commands are spawned with `posix_spawn` in their own process group with clean signal masks. Timeout/cancel sends SIGTERM, then SIGKILL after 400 ms, killing the whole process tree (no orphaned children).
+- **Cancellation**: MCP handles `notifications/cancelled` and aborts the helper job (observed cancel latency ~50 ms); queued requests that were already cancelled never start.
+- **Bounded memory & disk**: command output goes to temp files and only the first 1 MB per stream is read back (responses capped at 200k chars); `read_file` reads a bounded prefix instead of loading whole files. Stale IPC files (15 min) and temp files (1 h) are cleaned up; requests whose client process is gone are dropped.
+- **Robust stdio**: tool calls run asynchronously, stdout writes are locked, `SIGPIPE` is ignored, and on stdin EOF in-flight requests get a short grace period before being cancelled.
+- **Log rotation**: logs rotate at 2 MB (`.1` backup). The LaunchAgent checks the helper every 30 s.
+
 ## Limitations
 
 - Gemini may impose its own timeout on MCP tool calls; for long-running servers
@@ -119,7 +131,7 @@ deleted after use; stale files older than 10 minutes are cleaned up.
 - AppleEvents targets (e.g. controlling other apps via `osascript`) may still
   trigger macOS Automation prompts the first time.
 - Closing the Terminal.app window that hosts the helper kills it; the
-  LaunchAgent restarts it within 120 s (or `launchctl kickstart`).
+  LaunchAgent restarts it within 30 s (or `launchctl kickstart`).
 - Tested with Gemini for macOS 1.159 on macOS 26.
 
 ## License
