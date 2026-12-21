@@ -72,6 +72,21 @@ gemini-bypass-helper --autoclick --dry-run --once
 - `gemini-bypass-helper-daemon.log` — 守护进程 + 自动点击日志（超过 2 MB 自动轮转）
 - `gemini-bypass-helper-daemon.launchd.log` — LaunchAgent 拉起日志
 
+### 报 `not-found` / Local Shell 没连上
+
+如果任务对话里提示 `custom_local_mcp__local-xxxx:run_command` 之类的工具 `not-found`：
+
+1. 确认当前对话是 **任务** 模式，而不是普通「对话」模式。
+2. 检查 `~/.gemini/config/mcp_config.json`。如果它是空文件或损坏的 JSON，Gemini 会报 `Failed to decode mcp_config.json`，刷新本地 MCP 注册表时会把自定义本地 MCP 丢掉。修复命令：
+
+   ```sh
+   mkdir -p ~/.gemini/config
+   printf '{\n  "mcpServers": {}\n}\n' > ~/.gemini/config/mcp_config.json
+   chmod 600 ~/.gemini/config/mcp_config.json
+   ```
+
+3. 退出并重新打开 Gemini，然后**新开**一个任务对话（旧对话可能还缓存着失败的工具列表）。
+
 ## 风险说明
 
 这个工具的目的就是绕过 Gemini 的沙盒并自动批准权限卡片。只建议在你自己信任的个人机器上使用。

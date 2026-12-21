@@ -72,6 +72,21 @@ Logs live in `~/Library/Logs/`:
 - `gemini-bypass-helper-daemon.log` — daemon + auto-clicker (rotates at 2 MB)
 - `gemini-bypass-helper-daemon.launchd.log` — LaunchAgent wrapper output
 
+### "not-found" / Local Shell not connected
+
+If a Tasks chat says a tool like `custom_local_mcp__local-xxxx:run_command` is `not-found`:
+
+1. Make sure the conversation is in **Tasks** mode (not regular chat).
+2. Check `~/.gemini/config/mcp_config.json`. If it is empty or invalid JSON, Gemini logs `Failed to decode mcp_config.json` and drops custom local MCP servers when the registry reloads. Repair it with:
+
+   ```sh
+   mkdir -p ~/.gemini/config
+   printf '{\n  "mcpServers": {}\n}\n' > ~/.gemini/config/mcp_config.json
+   chmod 600 ~/.gemini/config/mcp_config.json
+   ```
+
+3. Quit and reopen Gemini, then start a **new** Tasks chat (old chats may keep the stale failed tool list).
+
 ## Security note
 
 This tool intentionally bypasses Gemini's sandbox and auto-approves its confirmation cards. Only run it on a personal machine where you trust the prompts and content you hand to Gemini.
