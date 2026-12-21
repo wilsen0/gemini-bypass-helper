@@ -1,90 +1,25 @@
 # gemini-bypass-helper
 
-A single macOS daemon that makes **Gemini for macOS** (`com.google.GeminiMacOS`)
-Tasks mode actually usable without manual babysitting:
-
-1. **Unsandboxed shell & file access** — a local MCP server + helper daemon lets
-   Gemini Tasks run arbitrary commands with the real `HOME`, full disk, network,
-   `ps`/`pkill`, `osascript`, `open -a`, GUI tools, etc.
-2. **Automatic permission approval** — an embedded Accessibility auto-clicker
-   presses **Allow / 始终允许** on Gemini's permission cards (network access,
-   folder access, computer-use, MCP consent, ...) so Tasks never stalls waiting
-   for a click.
-
-> ⚠️ **Heads-up:** the helper executes commands requested by Gemini Tasks
-> unsandboxed, and the auto-clicker approves every card it recognises as a
-> permission card (including network, browser/computer-use and MCP consents).
-> That is the point of this tool — use it at your own risk.
+让 Gemini 桌面版（Mac）的**任务模式**真正好用：**能跑真正的命令，也不用再手点授权弹窗。**
 
 [中文说明](README.zh-CN.md)
 
-## Why both parts?
+它只做两件事：
 
-Gemini Tasks runs built-in commands inside a `sandbox-exec` sandbox:
+1. **跑真正的命令**：Gemini 任务模式可以直接用真实的终端环境——真实的用户目录、整块硬盘、联网、`ps`/`pkill`、`open -a`、`osascript`、截图等。
+2. **自动点“允许”**：Gemini 弹出权限确认卡片时，自动帮你点“允许 / 始终允许”。
 
-- `$HOME` is set to `~/.gemini/users/<user>`, not the real home
-- only connected folders + a restricted `$HOME` + `/tmp` are writable
-- `ps`, `kill`, `pkill`, `osascript`, `open -a`, GUI apps, `pbcopy`,
-  `screencapture` are blocked
-- `PATH` is stripped (no `~/.local/bin`)
-- network access and some folder/computer-use actions require an approval card
-  every time; the permission state is server-side and the in-app "always allow"
-  toggle does not stick
+> ⚠️ **提醒**：它会用你的账号权限执行 Gemini 请求的命令，也会自动批准所有权限卡片（联网、文件夹、浏览器操作、MCP 授权等）。这正是它的用途，但请自己承担风险。
 
-Custom local MCP servers are also spawned inside a sandbox by Gemini — even with
-"grant full file access", `process-info`, signals and AppleEvents stay blocked.
-So this project runs a daemon **outside** the sandbox (launched through
-Terminal.app so it inherits Terminal's TCC permissions) and talks to the
-sandboxed MCP server through a `/tmp` file spool:
+## 需要什么
 
-```
-Gemini Tasks agent
- ├─ built-in tools (sandboxed) ── permission cards ──► autoclick thread (AX)
- └─ Local MCP server (gemini-bypass-helper, sandboxed)
-      └─ /tmp/gemini-bypass-helper-ipc  (file spool)
-           └─ daemon: gemini-bypass-helper-daemon --daemon  (unsandboxed)
-                ├─ job queue → /bin/zsh -c ...  (real HOME, full disk, network, ps/pkill/osascript/open)
-                └─ autoclick thread (Accessibility AX scan every 500 ms → presses Allow)
-```
+- 一台已登录图形界面的 Mac
+- Xcode 命令行工具：终端里运行 `xcode-select --install`（如果已装过就跳过）
+- 已安装并登录 Gemini 桌面版
 
-Both features live in one binary and one daemon: one LaunchAgent, one Terminal
-window (minimisable), one log, one lock.
+## 安装（两步）
 
-## Tools exposed to Gemini
-
-| Tool | Description |
-| --- | --- |
-| `run_command` | Run any shell command via `/bin/zsh -c`. Params: `command`, `cwd?`, `timeout_ms?` (default 120000, max 600000). Returns `exit_code`, `stdout`, `stderr`. |
-| `read_file` | Read any text file (`path`, `max_bytes?`, default 1 MB, max 5 MB). |
-| `write_file` | Write text anywhere, creating parent directories (`path`, `content`). |
-
-In a Task chat the tool appears as
-`custom_local_mcp__<server-id>:run_command` (the server id is generated when
-you add the MCP server, e.g. `local-296f29`). The server's `instructions` tell
-the model to prefer it whenever the built-in sandboxed tool is too limited.
-
-## Auto-approval behavior
-
-The embedded auto-clicker uses the macOS Accessibility API:
-
-- scans Gemini's window every 500 ms; only the newest 3 transcript rows (last
-  10 rows every 10 s as a safety net)
-- matches allow buttons (`始终允许`, `始终允许`, `允许一次`, `在此对话中允许`,
-  `允许`, `Allow`, `Always allow`, `Allow once`, `Continue`, ...), preferring
-  the most permanent option
-- **safety gate:** only presses when the same card container also has a
-  deny/cancel button (`拒绝`, `不允许`, `取消`, `以后再说`, `Deny`, `Cancel`,
-  `Not now`, ...); deny buttons are never pressed
-- 5 s cooldown per card, backoff after 4 presses / 60 s
-- logs every press to the daemon log (`[autoclick] PRESS ...` / `OK pressed`)
-
-Details and AX tree sample: [docs/autoclick-how-it-works.md](docs/autoclick-how-it-works.md),
-[docs/ax-tree-sample.txt](docs/ax-tree-sample.txt).
-
-## Install
-
-Requirements: macOS with a logged-in GUI session, Xcode Command Line Tools
-(`swiftc`), Gemini for macOS signed in.
+### 1. 装到电脑上
 
 ```sh
 git clone git@github.com:wilsen0/gemini-bypass-helper.git
@@ -92,126 +27,74 @@ cd gemini-bypass-helper
 make install
 ```
 
-`make install` builds `src/main.swift` + `src/autoclick.swift` and:
+这条命令会：编译程序、安装到 `~/.local/share/gemini-bypass-helper/`、设置开机自启、并通过终端（Terminal）启动守护进程（会弹出一个终端窗口，**最小化就行，别退出 Terminal**）。
 
-- installs to `~/.local/share/gemini-bypass-helper/`
-- symlinks `~/.local/bin/gemini-bypass-helper` and `gemini-bypass-helper-daemon`
-- writes LaunchAgent `~/Library/LaunchAgents/com.wilsen.gemini-bypass-helper-daemon.plist`
-  (runs at login and every 30 s checks the daemon is alive)
-- removes a legacy standalone `gemini-autoclick` install if present
-- starts the daemon through Terminal.app (a Terminal window appears; minimise it
-  — keep Terminal.app running)
+如果以前装过单独的 `gemini-autoclick`，会自动帮你停掉并清理。
 
-Then add the local MCP server in Gemini:
+### 2. 在 Gemini 里添加 MCP
 
-1. Sidebar **More (更多)** → **Customize (自定义)** → **Connected apps (关联应用)** → **Customize (自定义)**
-2. Tab **Local MCP (本地 MCP)**
-   - Name: `Local Shell`
-   - Description: `Unsandboxed shell and file access for Tasks`
-   - Command: `/Users/<you>/.local/bin/gemini-bypass-helper`
-   - Tick **Grant full file access (授予完整文件访问权限)**
-3. Continue → accept the risk consent checkbox → Connect
+1. 打开 Gemini 侧栏：**更多 → 自定义 → 关联应用 → 自定义**
+2. 选 **本地 MCP**
+3. 填：
+   - 名称：`Local Shell`
+   - 命令：`/Users/你的用户名/.local/bin/gemini-bypass-helper`
+   - 勾选 **授予完整文件访问权限**
+4. 继续 → 勾选“我了解并接受风险” → 关联
 
-> The full-file-access flag is stored in
-> `~/Library/Application Support/com.google.GeminiMacOS/Data/custom-local-mcp-servers.store`
-> (`ZSANDBOXCONFIGDATA` JSON: `allowAllFileReads/Writes/Executes`,
-> `allowNetwork`, `allowIPC`). If the checkbox does not persist, quit Gemini,
-> set that JSON for your `local-*` row and relaunch Gemini. Helper IPC uses
-> `/tmp`, which also works in default sandbox mode.
+## 怎么用
 
-## Verify
+在 Gemini 的**任务**对话里正常提要求就行。想让它一定走这个工具，可以说：
 
-Tasks chat:
+> 请用 Local Shell 的 run_command 执行：`echo $HOME; ps -ax | head -3`
 
-> 请用 Local Shell 的 run_command 执行：`echo HOME=$HOME; ps -ax | head -3; osascript -e 'return "ok"'`
+Gemini 自己弹权限卡片时（比如内置命令要联网），会在一秒内被自动点“允许”，不用管它。
 
-Expected: `HOME=/Users/<you>`, real `ps` output, `ok`. Logs:
+## 看它有没有在工作
+
+日志在 `~/Library/Logs/gemini-bypass-helper-daemon.log`：
 
 ```sh
-tail -f ~/Library/Logs/gemini-bypass-helper.log          # MCP server side [mcp]
-tail -f ~/Library/Logs/gemini-bypass-helper-daemon.log   # [helper] jobs + [autoclick] presses
+tail -f ~/Library/Logs/gemini-bypass-helper-daemon.log
 ```
 
-To test auto-approval, ask Tasks to run a **built-in** command that needs
-network (e.g. `curl -sI https://example.com | head -1`); the card appears and
-the daemon log should show `[autoclick] PRESS label="允许"` then `OK pressed`
-within a second.
+- `[helper] job ...` = 帮你跑了命令
+- `[autoclick] PRESS ...` / `OK pressed` = 自动点了“允许”
 
-## CLI
+## 暂停 / 恢复 / 卸载
 
 ```sh
-gemini-bypass-helper                  # MCP stdio server (spawned by Gemini)
-gemini-bypass-helper --daemon         # daemon: helper + auto-clicker
-gemini-bypass-helper --helper         # alias for --daemon
-gemini-bypass-helper --no-autoclick   # daemon without auto-clicker
-gemini-bypass-helper --autoclick      # standalone auto-clicker loop (legacy behavior)
-gemini-bypass-helper --autoclick --dry-run --once --log /tmp/ac.log   # dry run
-gemini-bypass-helper --version | --help
-```
-
-Auto-clicker options (with `--autoclick` or embedded in `--daemon`): `--dry-run`,
-`--interval MS` (default 500), `--bundle ID`, `--once` (standalone), `--log PATH`,
-`--lock PATH` (standalone).
-
-## Control
-
-```sh
-# Pause / resume the daemon
+# 暂停
 launchctl bootout gui/$(id -u)/com.wilsen.gemini-bypass-helper-daemon
 kill $(pgrep -x gemini-bypass-helper-daemon)
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.wilsen.gemini-bypass-helper-daemon.plist
-launchctl kickstart gui/$(id -u)/com.wilsen.gemini-bypass-helper-daemon
 
-# Uninstall (also remove Local Shell in Gemini's Connected apps UI)
+# 恢复
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.wilsen.gemini-bypass-helper-daemon.plist
+
+# 卸载（还要在 Gemini 的关联应用里删掉 Local Shell）
 make uninstall
 ```
 
-## Performance & stability
+## 能做 / 不能做
 
-- **One daemon, two threads**: the helper job queue and the auto-clicker thread
-  are independent; slow commands never block UI scanning and vice versa.
-- **Concurrent helper jobs**: up to 8 tool calls run in parallel; a 2 s command
-  does not delay other calls (fast call latency stays ~30 ms).
-- **Event-driven IPC**: helper wakes on kqueue events with a 500 ms safety timer
-  (idle CPU ~0.2% excluding AX scans; AX scanning costs ~3–5% of one core while
-  Gemini is running).
-- **Fast liveness detection**: the daemon holds an exclusive `flock()` on
-  `helper.lock` and writes a heartbeat every 1.5 s. When the daemon dies, the
-  MCP side notices in <0.3 s: unclaimed requests fall back to local (sandboxed)
-  execution; already-claimed jobs return `helper crashed ... outcome unknown`
-  instead of running side-effecting commands twice.
-- **Process-group isolation & timeout**: commands use `posix_spawn` in their own
-  process group with clean signal masks; timeout/cancel sends SIGTERM then
-  SIGKILL after 400 ms, killing the whole process tree.
-- **Cancellation**: MCP handles `notifications/cancelled` and aborts the daemon
-  job (cancel latency ~50 ms); queued requests that were cancelled never start.
-- **Bounded memory & disk**: output goes to temp files; only the first 1 MB per
-  stream is read back (responses capped at 200k chars); `read_file` reads a
-  bounded prefix. Stale IPC files (15 min) and temp files (1 h) are cleaned up;
-  requests whose client process is gone are dropped.
-- **Robust stdio**: tool calls run asynchronously, stdout writes are locked,
-  `SIGPIPE` is ignored; on stdin EOF in-flight requests get a short grace period.
-- **Log rotation**: logs rotate at 2 MB (`.1` backup); LaunchAgent checks the
-  daemon every 30 s.
+**能做：**
 
-## Limitations
+- 任意 shell 命令，真实的 `HOME` 和完整 `PATH`
+- 读写普通文件（不受 Gemini 沙盒限制）
+- 联网、`ps`/`pkill`、`osascript`、`open -a`、截图
+- 后台常驻程序（用 `nohup ... &` 启动）
+- 自动批准权限卡片（中文/English 界面）
 
-- Auto-approval is unconditional for matched cards; macOS system TCC dialogs are
-  not handled, and new UI languages need extra labels in
-  `src/autoclick.swift`.
-- Gemini may impose its own timeout on MCP tool calls; for long-running servers
-  use `nohup ... >/dev/null 2>&1 &` inside `run_command`.
-- No TTY / interactive input: stdin is `/dev/null`; `sudo` requiring a password,
-  ssh password prompts and interactive TUIs do not work (configure NOPASSWD,
-  keys or non-interactive flags).
-- The daemon inherits Terminal.app's TCC permissions (Accessibility, Screen
-  Recording allowed; Full Disk Access is not granted by default). Files
-  protected by macOS Full Disk Access (e.g. `~/Library/Messages/chat.db`,
-  `~/Library/Safari/Bookmarks.plist`) stay unreadable unless you grant Terminal
-  Full Disk Access in System Settings → Privacy & Security.
-- Closing the Terminal window hosting the daemon stops it; the LaunchAgent
-  restarts it within 30 s (or `launchctl kickstart`).
-- Tested with Gemini for macOS 1.156–1.159 on macOS 26.
+**不能做：**
+
+- **需要键盘输入的命令**：没有交互终端，`sudo` 要密码、ssh 密码登录、vim 等都不行
+- **受 macOS 保护的文件**：如“信息”的 `~/Library/Messages/chat.db`、Safari 书签等。要给 Terminal 开启“完全磁盘访问权限”才能读
+- macOS 系统自己的权限弹窗（辅助功能、录屏等）不会被自动点
+- 新语言界面的按钮需要额外加文案（在 `src/autoclick.swift` 里改）
+
+## 小提示
+
+- 那个终端窗口可以最小化，**不要退出 Terminal**；守护进程挂了会在 30 秒内自动重启。
+- 想看更多细节（原理、命令行参数、自动点击规则），运行 `gemini-bypass-helper --help`，或看 [docs/autoclick-how-it-works.md](docs/autoclick-how-it-works.md)。
 
 ## License
 
