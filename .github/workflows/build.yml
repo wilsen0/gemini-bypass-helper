@@ -13,8 +13,8 @@ jobs:
         run: make build
       - name: Smoke test
         run: |
-          ./build/gemini-task-shell --version
-          ./build/gemini-task-shell --help
+          ./build/gemini-bypass-helper --version
+          ./build/gemini-bypass-helper --help
           make test
       - name: Shell lint
         run: sh -n scripts/ensure-helper.sh scripts/install.sh scripts/uninstall.sh

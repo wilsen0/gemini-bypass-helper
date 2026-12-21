@@ -1,4 +1,4 @@
-# gemini-task-shell
+# gemini-bypass-helper
 
 让 **Gemini macOS 桌面版** 的 Tasks 模式获得完整的、无沙盒的 shell 和文件访问能力（通过本地 MCP 服务器实现）。
 
@@ -18,9 +18,9 @@ Gemini Tasks 的 `client:run_command` 运行在 `sandbox-exec` 沙盒里：
 
 ```
 Gemini Tasks agent
-  └─ MCP 服务器（gemini-task-shell，Gemini 启动，在沙盒内）
-       └─ /tmp/gemini-task-shell-ipc（文件队列）
-            └─ helper 守护进程（gemini-task-shell --helper，沙盒外）
+  └─ MCP 服务器（gemini-bypass-helper，Gemini 启动，在沙盒内）
+       └─ /tmp/gemini-bypass-helper-ipc（文件队列）
+            └─ helper 守护进程（gemini-bypass-helper-daemon --helper，沙盒外）
                  └─ /bin/zsh -c <命令>（真实 HOME、全盘、联网、ps/pkill/osascript/open 都可）
 ```
 
@@ -39,15 +39,15 @@ Tasks 对话里模型看到的工具名类似 `custom_local_mcp__<server-id>:run
 ## 安装
 
 ```sh
-git clone <repo-url> gemini-task-shell
-cd gemini-task-shell
+git clone <repo-url> gemini-bypass-helper
+cd gemini-bypass-helper
 make install
 ```
 
 `make install` 会编译并：
 
-- 安装到 `~/.local/share/gemini-task-shell/`，并在 `~/.local/bin/` 建软链
-- 写入 LaunchAgent：`~/Library/LaunchAgents/com.wilsen.gemini-task-shell-helper.plist`（登录自启 + 每 30 秒检查）
+- 安装到 `~/.local/share/gemini-bypass-helper/`，并在 `~/.local/bin/` 建软链
+- 写入 LaunchAgent：`~/Library/LaunchAgents/com.wilsen.gemini-bypass-helper-daemon.plist`（登录自启 + 每 30 秒检查）
 - 启动 helper（会弹出一个 Terminal 窗口，最小化即可；不要退出 Terminal.app）
 
 然后在 Gemini 里添加本地 MCP：
@@ -56,7 +56,7 @@ make install
 2. 选 **本地 MCP**：
    - 名称：`Local Shell`
    - 说明：`Unsandboxed shell and file access for Tasks`
-   - 命令：`/Users/<你>/.local/bin/gemini-task-shell`
+   - 命令：`/Users/<你>/.local/bin/gemini-bypass-helper`
    - 勾选 **授予完整文件访问权限**
 3. 继续 → 勾选“我了解并接受…风险” → 关联
 
@@ -74,20 +74,20 @@ make install
 应看到 `HOME=/Users/<你>`、真实 `ps` 输出和 `ok`。日志：
 
 ```sh
-tail -f ~/Library/Logs/gemini-task-shell.log          # MCP 服务器
-tail -f ~/Library/Logs/gemini-task-shell-helper.log   # helper
+tail -f ~/Library/Logs/gemini-bypass-helper.log          # MCP 服务器
+tail -f ~/Library/Logs/gemini-bypass-helper-daemon.log   # helper
 ```
 
 ## 控制
 
 ```sh
 # 暂停 helper
-launchctl bootout gui/$(id -u)/com.wilsen.gemini-task-shell-helper
-kill $(pgrep -x gemini-task-shell-helper)
+launchctl bootout gui/$(id -u)/com.wilsen.gemini-bypass-helper-daemon
+kill $(pgrep -x gemini-bypass-helper-daemon)
 
 # 恢复 / 重启
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.wilsen.gemini-task-shell-helper.plist
-launchctl kickstart gui/$(id -u)/com.wilsen.gemini-task-shell-helper
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.wilsen.gemini-bypass-helper-daemon.plist
+launchctl kickstart gui/$(id -u)/com.wilsen.gemini-bypass-helper-daemon
 
 # 卸载（还要在 Gemini 关联应用界面里删掉 Local Shell）
 make uninstall

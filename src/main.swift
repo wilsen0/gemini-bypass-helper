@@ -1,4 +1,4 @@
-// gemini-task-shell — MCP (stdio) server that runs commands unsandboxed for Gemini Tasks.
+// gemini-bypass-helper — MCP (stdio) server that runs commands unsandboxed for Gemini Tasks.
 //
 // Modes:
 //   (default)   MCP stdio server (newline-delimited JSON-RPC 2.0)
@@ -25,9 +25,9 @@ import Darwin
 
 let VERSION = "1.2.0"
 let HOME = NSHomeDirectory()
-let logPath = "\(HOME)/Library/Logs/gemini-task-shell.log"
-let helperLogPath = "\(HOME)/Library/Logs/gemini-task-shell-helper.log"
-let IPC_DIR = "/tmp/gemini-task-shell-ipc"
+let logPath = "\(HOME)/Library/Logs/gemini-bypass-helper.log"
+let helperLogPath = "\(HOME)/Library/Logs/gemini-bypass-helper-daemon.log"
+let IPC_DIR = "/tmp/gemini-bypass-helper-ipc"
 let HEARTBEAT_PATH = "\(IPC_DIR)/helper.hb"
 let LOCK_PATH = "\(IPC_DIR)/helper.lock"
 let isHelperMode = CommandLine.arguments.contains("--helper")
@@ -37,18 +37,18 @@ let MAX_OUTPUT_CHARS = 200_000
 
 let cliArgs = CommandLine.arguments
 if cliArgs.contains("--version") {
-    print("gemini-task-shell \(VERSION)")
+    print("gemini-bypass-helper \(VERSION)")
     exit(0)
 }
 if cliArgs.contains("--help") {
     print("""
-    gemini-task-shell \(VERSION) — unsandboxed shell/file MCP tools for Gemini Tasks
+    gemini-bypass-helper \(VERSION) — unsandboxed shell/file MCP tools for Gemini Tasks
 
     Usage:
-      gemini-task-shell              Run the MCP stdio server (spawned by Gemini)
-      gemini-task-shell --helper     Run the unsandboxed helper daemon
-      gemini-task-shell --version    Print version
-      gemini-task-shell --help       Show this help
+      gemini-bypass-helper              Run the MCP stdio server (spawned by Gemini)
+      gemini-bypass-helper --helper     Run the unsandboxed helper daemon
+      gemini-bypass-helper --version    Print version
+      gemini-bypass-helper --help       Show this help
 
     Environment:
       GEMINI_TASK_SHELL_STDOUT=1     Also echo log lines to stdout
@@ -64,7 +64,7 @@ if cliArgs.contains("--help") {
 
 // MARK: - Logging
 
-let logQueue = DispatchQueue(label: "gemini-task-shell.log")
+let logQueue = DispatchQueue(label: "gemini-bypass-helper.log")
 var logCounter = 0
 
 func dlog(_ msg: String) {
@@ -203,8 +203,8 @@ func executeCommand(command: String, cwd: String?, timeoutMs: Int, cancelPath: S
 
     let tmpDir = NSTemporaryDirectory()
     let token = "\(getpid())-\(UUID().uuidString)"
-    let outPath = tmpDir + "gemini-task-shell-\(token).out"
-    let errPath = tmpDir + "gemini-task-shell-\(token).err"
+    let outPath = tmpDir + "gemini-bypass-helper-\(token).out"
+    let errPath = tmpDir + "gemini-bypass-helper-\(token).err"
     defer {
         try? FileManager.default.removeItem(atPath: outPath)
         try? FileManager.default.removeItem(atPath: errPath)
@@ -516,13 +516,13 @@ func callHelper(tool: String, args: [String: Any], waitMs: Int, cancel: RequestC
 
 let jobQueue: OperationQueue = {
     let q = OperationQueue()
-    q.name = "gemini-task-shell.jobs"
+    q.name = "gemini-bypass-helper.jobs"
     q.maxConcurrentOperationCount = 8
     q.qualityOfService = .userInitiated
     return q
 }()
 
-let scanQueue = DispatchQueue(label: "gemini-task-shell.scan")
+let scanQueue = DispatchQueue(label: "gemini-bypass-helper.scan")
 let scanStateLock = NSLock()
 var scanPending = false
 
@@ -621,7 +621,7 @@ func cleanupStale() {
     let tmpDir = NSTemporaryDirectory()
     let tempCutoff = Date().addingTimeInterval(-3600)
     if let items = try? fm.contentsOfDirectory(atPath: tmpDir) {
-        for n in items where n.hasPrefix("gemini-task-shell-") {
+        for n in items where n.hasPrefix("gemini-bypass-helper-") {
             let p = tmpDir + n
             if let a = try? fm.attributesOfItem(atPath: p),
                let m = a[.modificationDate] as? Date, m < tempCutoff {
@@ -672,7 +672,7 @@ func runHelperLoop() -> Never {
         dlog("another helper instance is already running; exiting")
         exit(0)
     }
-    dlog("=== gemini-task-shell helper \(VERSION) starting pid=\(getpid()) HOME=\(HOME) uid=\(getuid()) ===")
+    dlog("=== gemini-bypass-helper helper \(VERSION) starting pid=\(getpid()) HOME=\(HOME) uid=\(getuid()) ===")
     startHeartbeat()
     cleanupStale()
 
@@ -798,7 +798,7 @@ func runToolForMCP(name: String, args: [String: Any], cancel: RequestCancellatio
         dlog("helper not running; falling back to local execution")
     }
     let text = executeTool(name: name, args: args, cancelPath: nil)
-    return text + "\n[gemini-task-shell: helper not running — executed inside sandbox]"
+    return text + "\n[gemini-bypass-helper: helper not running — executed inside sandbox]"
 }
 
 func handle(_ req: [String: Any]) {
@@ -826,7 +826,7 @@ func handle(_ req: [String: Any]) {
         reply(id: reqId, result: [
             "protocolVersion": proto,
             "capabilities": ["tools": ["listChanged": false]],
-            "serverInfo": ["name": "gemini-task-shell", "version": VERSION],
+            "serverInfo": ["name": "gemini-bypass-helper", "version": VERSION],
             "instructions": "This server gives full, unsandboxed access to the user's Mac. Prefer its run_command for anything the built-in sandbox blocks (ps/pkill/osascript/open -a, files outside connected folders, pip/venv, real HOME=\(HOME)).",
         ])
     case "ping":
@@ -865,7 +865,7 @@ func handle(_ req: [String: Any]) {
     }
 }
 
-dlog("=== gemini-task-shell \(VERSION) starting pid=\(getpid()) HOME=\(HOME) ===")
+dlog("=== gemini-bypass-helper \(VERSION) starting pid=\(getpid()) HOME=\(HOME) ===")
 while let line = readLine(strippingNewline: true) {
     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty { continue }
@@ -899,5 +899,5 @@ if !pending.isEmpty {
         usleep(20_000)
     }
 }
-dlog("=== gemini-task-shell exiting ===")
+dlog("=== gemini-bypass-helper exiting ===")
 exit(0)

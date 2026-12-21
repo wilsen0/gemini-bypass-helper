@@ -1,4 +1,4 @@
-BIN := build/gemini-task-shell
+BIN := build/gemini-bypass-helper
 
 .PHONY: build test install uninstall clean
 

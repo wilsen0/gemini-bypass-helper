@@ -1,4 +1,4 @@
-# gemini-task-shell
+# gemini-bypass-helper
 
 Give **Gemini for macOS** Tasks mode (`com.google.GeminiMacOS`) full, unsandboxed
 shell and file access via a local MCP server.
@@ -21,9 +21,9 @@ project therefore combines two processes:
 
 ```
 Gemini Tasks agent
-  └─ MCP server (gemini-task-shell, spawned by Gemini, sandboxed)
-       └─ /tmp/gemini-task-shell-ipc  (file spool)
-            └─ helper daemon (gemini-task-shell --helper, unsandboxed)
+  └─ MCP server (gemini-bypass-helper, spawned by Gemini, sandboxed)
+       └─ /tmp/gemini-bypass-helper-ipc  (file spool)
+            └─ helper daemon (gemini-bypass-helper-daemon --helper, unsandboxed)
                  └─ /bin/zsh -c <command>   (real HOME, full disk, network, ps/pkill/osascript/open)
 ```
 
@@ -48,15 +48,15 @@ to use it whenever the built-in sandboxed tool fails.
 ## Install
 
 ```sh
-git clone <repo-url> gemini-task-shell
-cd gemini-task-shell
+git clone <repo-url> gemini-bypass-helper
+cd gemini-bypass-helper
 make install
 ```
 
 `make install` builds the binary and:
 
-- installs to `~/.local/share/gemini-task-shell/` (plus symlinks in `~/.local/bin/`)
-- writes LaunchAgent `~/Library/LaunchAgents/com.wilsen.gemini-task-shell-helper.plist`
+- installs to `~/.local/share/gemini-bypass-helper/` (plus symlinks in `~/.local/bin/`)
+- writes LaunchAgent `~/Library/LaunchAgents/com.wilsen.gemini-bypass-helper-daemon.plist`
   which starts the helper at login and checks every 30 s that it is alive
 - starts the helper (a Terminal window appears; minimise it — keep Terminal.app running)
 
@@ -66,7 +66,7 @@ Then add the MCP server in Gemini:
 2. Tab **Local MCP (本地 MCP)**
    - Name: `Local Shell`
    - Description: `Unsandboxed shell and file access for Tasks`
-   - Command: `/Users/<you>/.local/bin/gemini-task-shell`
+   - Command: `/Users/<you>/.local/bin/gemini-bypass-helper`
    - Tick **Grant full file access (授予完整文件访问权限)**
 3. Continue → tick the risk consent checkbox → Connect (关联)
 
@@ -86,20 +86,20 @@ In a Tasks chat ask:
 Expected: `HOME=/Users/<you>`, real `ps` output, `ok`. Logs:
 
 ```sh
-tail -f ~/Library/Logs/gemini-task-shell.log          # MCP server side
-tail -f ~/Library/Logs/gemini-task-shell-helper.log   # helper jobs
+tail -f ~/Library/Logs/gemini-bypass-helper.log          # MCP server side
+tail -f ~/Library/Logs/gemini-bypass-helper-daemon.log   # helper jobs
 ```
 
 ## Control
 
 ```sh
 # Pause helper
-launchctl bootout gui/$(id -u)/com.wilsen.gemini-task-shell-helper
-kill $(pgrep -x gemini-task-shell-helper)
+launchctl bootout gui/$(id -u)/com.wilsen.gemini-bypass-helper-daemon
+kill $(pgrep -x gemini-bypass-helper-daemon)
 
 # Resume / restart
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.wilsen.gemini-task-shell-helper.plist
-launchctl kickstart gui/$(id -u)/com.wilsen.gemini-task-shell-helper
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.wilsen.gemini-bypass-helper-daemon.plist
+launchctl kickstart gui/$(id -u)/com.wilsen.gemini-bypass-helper-daemon
 
 # Uninstall (also remove Local Shell from Gemini's Connected apps UI)
 make uninstall
@@ -107,7 +107,7 @@ make uninstall
 
 ## IPC security
 
-The spool dir is `/tmp/gemini-task-shell-ipc` (mode `0700`). Requests are
+The spool dir is `/tmp/gemini-bypass-helper-ipc` (mode `0700`). Requests are
 atomically renamed `*.req` JSON files; the helper only accepts regular files
 owned by the current uid and never follows symlinks. Requests/responses are
 deleted after use; stale files older than 10 minutes are cleaned up.
