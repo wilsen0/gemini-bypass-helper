@@ -248,7 +248,9 @@ final class Autoclicker {
         fullScanTick += 1
         let interval = max(100, cfg.intervalMs)
         let allRows = (fullScanTick % max(1, Int(cfg.scanAllRowsEvery * 1000 / interval)) == 0)
-        for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier == cfg.bundle {
+        // Query LaunchServices directly on every scan: NSWorkspace.shared.runningApplications
+        // can stay stale in a long-running CLI process after the target app restarts.
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: cfg.bundle) {
             let ax = AXUIElementCreateApplication(app.processIdentifier)
             var v: CFTypeRef?
             guard AXUIElementCopyAttributeValue(ax, kAXWindowsAttribute as CFString, &v) == .success,
