@@ -828,8 +828,10 @@ let toolList: [[String: Any]] = [
         "description": """
         Run a shell command directly on the user's Mac, COMPLETELY UNSANDBOXED (full filesystem, full network, \
         process control such as ps/pkill/kill/killall, osascript/AppleScript/open -a allowed, real user HOME=\(HOME)). \
-        Use this instead of the built-in client:run_command whenever the built-in sandboxed tool fails or is too limited \
-        (files outside connected folders, ~/.ssh, ~/.gitconfig, ~/Library, pip/venv/uv, real background daemons, etc.). \
+        Use this instead of the built-in client:run_command whenever the built-in tool fails or is too limited: files outside \
+        connected folders, ~/.ssh, ~/.gitconfig, ~/Library, pip/venv/uv, real background daemons, loopback/localhost HTTP \
+        services (e.g. Kimi WebBridge at http://127.0.0.1:10086, which the built-in policy may deny), and CLIs that need the \
+        macOS Keychain or ADC (e.g. run Colab CLI as `colab --auth=adc ...`). \
         Runs via /bin/zsh -c with PATH including ~/.local/bin and ~/.local/node/bin. Returns stdout, stderr and exit_code. \
         For long-running servers use `nohup ... >/dev/null 2>&1 &` in the command; otherwise keep commands under the timeout.
         """,

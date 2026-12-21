@@ -87,6 +87,13 @@ If a Tasks chat says a tool like `custom_local_mcp__local-xxxx:run_command` is `
 
 3. Quit and reopen Gemini, then start a **new** Tasks chat (old chats may keep the stale failed tool list).
 
+### Built-in policy blocks loopback or Keychain
+
+If Gemini's built-in `client:run_command` returns `POLICY_DECISION_DENY` for a local address such as `http://127.0.0.1:10086`, or a CLI cannot read the macOS Keychain (for example `colab status` fails with `Can't get password from keychain`), ask Gemini to use **Local Shell's `run_command`** instead — it runs unsandboxed. Useful examples:
+
+- Kimi WebBridge: `curl -s http://127.0.0.1:10086/status`
+- Colab CLI: use ADC to skip the Keychain: `colab --auth=adc status`
+
 ## Security note
 
 This tool intentionally bypasses Gemini's sandbox and auto-approves its confirmation cards. Only run it on a personal machine where you trust the prompts and content you hand to Gemini.

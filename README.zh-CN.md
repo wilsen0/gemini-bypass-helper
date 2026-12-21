@@ -87,6 +87,13 @@ gemini-bypass-helper --autoclick --dry-run --once
 
 3. 退出并重新打开 Gemini，然后**新开**一个任务对话（旧对话可能还缓存着失败的工具列表）。
 
+### 内置策略拦截回环地址或钥匙串
+
+如果 Gemini 内置的 `client:run_command` 访问本地地址（如 `http://127.0.0.1:10086`）返回 `POLICY_DECISION_DENY`，或者某个 CLI 读不到 macOS 钥匙串（例如 `colab status` 报 `Can't get password from keychain`），让 Gemini 改用 **Local Shell 的 `run_command`** 即可，它不受沙盒和该策略限制。常用示例：
+
+- Kimi WebBridge：`curl -s http://127.0.0.1:10086/status`
+- Colab CLI：用 ADC 跳过钥匙串：`colab --auth=adc status`
+
 ## 风险说明
 
 这个工具的目的就是绕过 Gemini 的沙盒并自动批准权限卡片。只建议在你自己信任的个人机器上使用。
