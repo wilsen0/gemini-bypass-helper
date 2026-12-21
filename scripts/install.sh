@@ -1,0 +1,64 @@
+#!/bin/sh
+# Build and install gemini-task-shell (MCP server + helper daemon) and its LaunchAgent.
+set -eu
+
+REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+INSTALL_DIR="$HOME/.local/share/gemini-task-shell"
+BIN_DIR="$HOME/.local/bin"
+AGENT_LABEL="${AGENT_LABEL:-com.wilsen.gemini-task-shell-helper}"
+AGENT_PLIST="$HOME/Library/LaunchAgents/$AGENT_LABEL.plist"
+BIN="$REPO_DIR/build/gemini-task-shell"
+
+if [ ! -x "$BIN" ]; then
+  echo "==> building"
+  mkdir -p "$REPO_DIR/build"
+  swiftc -O "$REPO_DIR/src/main.swift" -o "$BIN"
+fi
+
+echo "==> installing to $INSTALL_DIR"
+mkdir -p "$INSTALL_DIR" "$BIN_DIR" "$HOME/Library/LaunchAgents"
+install -m 755 "$BIN" "$INSTALL_DIR/gemini-task-shell"
+install -m 755 "$BIN" "$INSTALL_DIR/gemini-task-shell-helper"
+install -m 755 "$REPO_DIR/scripts/ensure-helper.sh" "$INSTALL_DIR/ensure-helper.sh"
+install -m 755 "$REPO_DIR/scripts/start-helper.command" "$INSTALL_DIR/start-helper.command"
+ln -sf "$INSTALL_DIR/gemini-task-shell" "$BIN_DIR/gemini-task-shell"
+ln -sf "$INSTALL_DIR/gemini-task-shell-helper" "$BIN_DIR/gemini-task-shell-helper"
+
+echo "==> writing $AGENT_PLIST"
+cat > "$AGENT_PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$AGENT_LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/sh</string><string>$INSTALL_DIR/ensure-helper.sh</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>120</integer>
+  <key>StandardOutPath</key><string>$HOME/Library/Logs/gemini-task-shell-helper.launchd.log</string>
+  <key>StandardErrorPath</key><string>$HOME/Library/Logs/gemini-task-shell-helper.launchd.log</string>
+</dict>
+</plist>
+PLIST
+plutil -lint "$AGENT_PLIST" >/dev/null
+
+echo "==> starting helper"
+kill $(pgrep -x gemini-task-shell-helper) 2>/dev/null || true
+launchctl bootout "gui/$(id -u)/$AGENT_LABEL" 2>/dev/null || true
+sleep 0.5
+launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST"
+sleep 2.5
+if pgrep -x gemini-task-shell-helper >/dev/null; then
+  echo "gemini-task-shell helper is running."
+else
+  echo "warning: helper not running yet; check $HOME/Library/Logs/gemini-task-shell-helper.log"
+fi
+echo
+echo "Next: add the local MCP server in Gemini for macOS:"
+echo "  More (更多) -> Customize (自定义) -> Connected apps (关联应用) -> Customize (自定义)"
+echo "  -> Local MCP (本地 MCP):"
+echo "      Name:        Local Shell"
+echo "      Description: Unsandboxed shell and file access for Tasks"
+echo "      Command:     $BIN_DIR/gemini-task-shell"
+echo "      [x] Grant full file access (授予完整文件访问权限)"
+echo "  -> Continue -> accept the risk checkbox -> Connect"

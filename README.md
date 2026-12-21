@@ -1,0 +1,127 @@
+# gemini-task-shell
+
+Give **Gemini for macOS** Tasks mode (`com.google.GeminiMacOS`) full, unsandboxed
+shell and file access via a local MCP server.
+
+[中文说明](README.zh-CN.md)
+
+## Why
+
+Gemini Tasks runs `client:run_command` inside a `sandbox-exec` sandbox that:
+
+- sets `$HOME` to `~/.gemini/users/<user>` instead of the real home
+- only allows files under connected folders + a restricted `$HOME` + `/tmp`
+- blocks `ps`, `kill`, `pkill`, `osascript`, `open -a`, GUI apps, `pbcopy`, `screencapture`
+- has a stripped `PATH` (often no `~/.local/bin`)
+- blocks network unless `RequiresNetworkAccess` is approved
+
+The app also spawns custom local MCP servers inside a sandbox (even with "full
+file access", `process-info` / `signal` / AppleEvents stay blocked). This
+project therefore combines two processes:
+
+```
+Gemini Tasks agent
+  └─ MCP server (gemini-task-shell, spawned by Gemini, sandboxed)
+       └─ /tmp/gemini-task-shell-ipc  (file spool)
+            └─ helper daemon (gemini-task-shell --helper, unsandboxed)
+                 └─ /bin/zsh -c <command>   (real HOME, full disk, network, ps/pkill/osascript/open)
+```
+
+The helper is started through Terminal.app (which already has macOS TCC
+permissions) so it also inherits Terminal's Accessibility / Automation /
+Screen Recording grants. If the helper is not running, the MCP server falls back
+to executing locally (sandboxed, like before).
+
+## Tools exposed to Gemini
+
+| Tool | Description |
+| --- | --- |
+| `run_command` | Run any shell command via `/bin/zsh -c`. Params: `command`, `cwd?`, `timeout_ms?` (default 120000, max 600000). Returns `exit_code`, `stdout`, `stderr`. |
+| `read_file` | Read any file as UTF-8 text (`path`, `max_bytes?`). |
+| `write_file` | Write text anywhere, creating parent directories (`path`, `content`). |
+
+In a Task chat the tool is visible to the model as
+`custom_local_mcp__<server-id>:run_command` (server id is generated when you add
+the MCP server, e.g. `local-296f29`). The server's `instructions` tell the model
+to use it whenever the built-in sandboxed tool fails.
+
+## Install
+
+```sh
+git clone <repo-url> gemini-task-shell
+cd gemini-task-shell
+make install
+```
+
+`make install` builds the binary and:
+
+- installs to `~/.local/share/gemini-task-shell/` (plus symlinks in `~/.local/bin/`)
+- writes LaunchAgent `~/Library/LaunchAgents/com.wilsen.gemini-task-shell-helper.plist`
+  which starts the helper at login and checks every 120 s that it is alive
+- starts the helper (a Terminal window appears; minimise it — keep Terminal.app running)
+
+Then add the MCP server in Gemini:
+
+1. Sidebar **More (更多)** → **Customize (自定义)** → **Connected apps (关联应用)** → **Customize (自定义)**
+2. Tab **Local MCP (本地 MCP)**
+   - Name: `Local Shell`
+   - Description: `Unsandboxed shell and file access for Tasks`
+   - Command: `/Users/<you>/.local/bin/gemini-task-shell`
+   - Tick **Grant full file access (授予完整文件访问权限)**
+3. Continue → tick the risk consent checkbox → Connect (关联)
+
+> Note: the "full file access" checkbox is stored in
+> `~/Library/Application Support/com.google.GeminiMacOS/Data/custom-local-mcp-servers.store`
+> (`ZSANDBOXCONFIGDATA` JSON: `allowAllFileReads/Writes/Executes`, `allowNetwork`, `allowIPC`).
+> If the checkbox does not persist, quit Gemini, set that JSON for your
+> `local-*` row, and relaunch Gemini. The helper IPC itself works in default
+> sandbox mode too because it uses `/tmp`.
+
+## Verify
+
+In a Tasks chat ask:
+
+> 请调用 Local Shell MCP 的 run_command 执行：echo HOME=$HOME; ps -ax | head -3; osascript -e 'return "ok"'
+
+Expected: `HOME=/Users/<you>`, real `ps` output, `ok`. Logs:
+
+```sh
+tail -f ~/Library/Logs/gemini-task-shell.log          # MCP server side
+tail -f ~/Library/Logs/gemini-task-shell-helper.log   # helper jobs
+```
+
+## Control
+
+```sh
+# Pause helper
+launchctl bootout gui/$(id -u)/com.wilsen.gemini-task-shell-helper
+kill $(pgrep -x gemini-task-shell-helper)
+
+# Resume / restart
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.wilsen.gemini-task-shell-helper.plist
+launchctl kickstart gui/$(id -u)/com.wilsen.gemini-task-shell-helper
+
+# Uninstall (also remove Local Shell from Gemini's Connected apps UI)
+make uninstall
+```
+
+## IPC security
+
+The spool dir is `/tmp/gemini-task-shell-ipc` (mode `0700`). Requests are
+atomically renamed `*.req` JSON files; the helper only accepts regular files
+owned by the current uid and never follows symlinks. Requests/responses are
+deleted after use; stale files older than 10 minutes are cleaned up.
+
+## Limitations
+
+- Gemini may impose its own timeout on MCP tool calls; for long-running servers
+  use `nohup ... >/dev/null 2>&1 &` inside `run_command`.
+- AppleEvents targets (e.g. controlling other apps via `osascript`) may still
+  trigger macOS Automation prompts the first time.
+- Closing the Terminal.app window that hosts the helper kills it; the
+  LaunchAgent restarts it within 120 s (or `launchctl kickstart`).
+- Tested with Gemini for macOS 1.159 on macOS 26.
+
+## License
+
+[MIT](LICENSE)
