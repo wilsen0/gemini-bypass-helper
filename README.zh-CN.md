@@ -101,6 +101,7 @@ gemini-bypass-helper --autoclick --dry-run --once
 
 - 调用 `goal(enabled=false)` 停止（Gemini 完成后、卡住需要你决策时、或你叫它停时可以自己调用；兜底也可以运行 `gemini-bypass-helper --goal-off`）。
 - 只监督开启 goal 的那个会话；切到别的对话会自动暂停。
+- 如果 Local Shell 还有命令在跑，或后台有 `sleep`/定时等待类进程没退出，不会自动发送「继续」。
 - 安全上限：单次启用最多自动发送 200 次「继续」。
 - 设计文档：[docs/goal-mode-design.md](docs/goal-mode-design.md)
 

@@ -35,6 +35,8 @@ let LOCK_PATH = "\(IPC_DIR)/helper.lock"
 let GOAL_STATE_PATH = "\(IPC_DIR)/goal.json"
 let MAX_CAPTURE_BYTES = 1_000_000
 let MAX_OUTPUT_CHARS = 200_000
+let lingerLock = NSLock()
+var lingerGroups: [(pgid: pid_t, cmd: String, at: Date)] = []
 
 // MARK: - CLI
 
@@ -350,6 +352,17 @@ func executeCommand(command: String, cwd: String?, timeoutMs: Int, cancelPath: S
         }
     }
 
+    if !timedOut && !cancelled {
+        errno = 0
+        if kill(-pid, 0) == 0 || errno == EPERM {
+            lingerLock.lock()
+            lingerGroups.append((pid, command, Date()))
+            if lingerGroups.count > 100 { lingerGroups.removeFirst(lingerGroups.count - 100) }
+            lingerLock.unlock()
+            dlog("background process group \(pid) still alive after command: \(command.prefix(80))")
+        }
+    }
+
     let outR = readPrefix(outPath, maxBytes: MAX_CAPTURE_BYTES)
     let errR = readPrefix(errPath, maxBytes: MAX_CAPTURE_BYTES)
     var text = "exit_code: \(code)\nstdout:\n\(formatTruncated(outR.text))"
@@ -612,6 +625,40 @@ let jobQueue: OperationQueue = {
     q.qualityOfService = .userInitiated
     return q
 }()
+
+func helperHasActiveJobs() -> Bool {
+    if jobQueue.operationCount > 0 { return true }
+    if let items = try? FileManager.default.contentsOfDirectory(atPath: IPC_DIR) {
+        for n in items where n.hasSuffix(".req") || n.hasSuffix(".run") { return true }
+    }
+    return false
+}
+
+func timerLikeCommand(_ cmd: String) -> Bool {
+    let c = cmd.lowercased()
+    let needles = ["sleep", "while ", "until ", "watch ", "crontab", "launchctl", "schedule", "pmset", "timer", " at "]
+    return needles.contains { c.contains($0) }
+}
+
+func helperActiveBackgroundWaits() -> [String] {
+    var out: [String] = []
+    let now = Date()
+    lingerLock.lock()
+    var kept: [(pgid: pid_t, cmd: String, at: Date)] = []
+    for g in lingerGroups {
+        if now.timeIntervalSince(g.at) > 86400 { continue }
+        errno = 0
+        if kill(-g.pgid, 0) == 0 || errno == EPERM {
+            kept.append(g)
+            if timerLikeCommand(g.cmd) {
+                out.append("\(g.cmd.prefix(100)) (pgid \(g.pgid))")
+            }
+        }
+    }
+    lingerGroups = kept
+    lingerLock.unlock()
+    return out
+}
 
 let scanQueue = DispatchQueue(label: "gemini-bypass-helper.scan")
 let scanStateLock = NSLock()

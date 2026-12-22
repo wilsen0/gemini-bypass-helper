@@ -101,6 +101,7 @@ For long unattended runs, call the `goal` tool with `enabled: true` (or ask Gemi
 
 - `goal(enabled=false)` stops it (Gemini can call it itself when done, blocked, or asked; you can also run `gemini-bypass-helper --goal-off` as a fallback).
 - Only the conversation where goal was enabled is supervised; switching to another conversation pauses it.
+- Auto-continue waits while a Local Shell command is still running, or while a background `sleep`/timer-like process from a helper command is still alive.
 - Safety cap: 200 auto-continues per activation.
 - Design doc: [docs/goal-mode-design.md](docs/goal-mode-design.md)
 

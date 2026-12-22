@@ -24,6 +24,7 @@ final class GoalDriver {
     var lastSig = ""
     var lastSigChange = Date()
     var exhausted = false
+    var waitingOnBackground = false
 
     init(statePath: String, log: @escaping (String) -> Void) {
         self.statePath = statePath
@@ -307,6 +308,23 @@ final class GoalDriver {
             // A permission card is pending; the embedded auto-clicker handles it first.
             return
         }
+
+        // Gemini may still be waiting on a Local Shell job (e.g. sleep/poll/upload).
+        if helperHasActiveJobs() {
+            lastSigChange = Date()
+            return
+        }
+        // Or it may have left a background timer/wait loop running in its own pgroup.
+        let bgWaits = helperActiveBackgroundWaits()
+        if !bgWaits.isEmpty {
+            if !waitingOnBackground {
+                waitingOnBackground = true
+                log("waiting for background process: \(bgWaits[0])")
+            }
+            lastSigChange = Date()
+            return
+        }
+        waitingOnBackground = false
 
         let now = Date()
         if let ln = lastNudgeAt {
