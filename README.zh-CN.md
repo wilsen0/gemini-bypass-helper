@@ -95,13 +95,13 @@ gemini-bypass-helper --autoclick --dry-run --once
 - Kimi WebBridge：`curl -s http://127.0.0.1:10086/status`
 - Colab CLI：用 ADC 跳过钥匙串：`colab --auth=adc status`
 
-## Goal 模式：让它自己接着干
+## Goal 模式：别再问我要不要继续了
 
-Gemini 干活总爱做一点就停下来问“要不要继续”，长任务一直盯着很烦。
+用 Gemini 跑长任务最磨人的地方，不是它不会干，是它干两下就停下来问一句“要继续吗”。人一走开，活儿就搁那儿了。
 
-开启 Goal 模式后，助手会盯着这个对话：等 Gemini 停下来，并且确认它没在跑命令、没在等定时任务、也没有权限卡片挂着，就过一会儿自动帮你在输入框里发一句「继续」。它会一直这样推着干，直到 Gemini 说完成/卡住，或者你叫停。
+Goal 模式说白了就是替你盯着它。你在任务对话里说一声“开启 goal 模式”，它就会调一下 `goal` 工具；之后只要这个对话安静下来——不是在跑命令、不是在等定时任务、也没有权限弹窗——等十几秒，助手就往输入框里塞一句「继续」发出去。一直这么催着，直到 Gemini 自己说干完了、卡住了，或者你让它停。
 
-用法很简单：在任务对话里说一句“开启 goal 模式”（Gemini 会调用 `goal` 工具）；想停就说“关闭 goal 模式”，或者终端里跑 `gemini-bypass-helper --goal-off`。只盯开启时的那个对话，切走会暂停；一次最多自动发 200 次「继续」。
+想收工就直说“关闭 goal 模式”，终端里跑 `gemini-bypass-helper --goal-off` 也行。它只认开启时那个对话，你切去别处它不会乱发；一次最多自动催 200 下，免得真出什么岔子时没完没了。
 
 设计文档：[docs/goal-mode-design.md](docs/goal-mode-design.md)
 

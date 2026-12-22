@@ -95,13 +95,13 @@ If Gemini's built-in `client:run_command` returns `POLICY_DECISION_DENY` for a l
 - Kimi WebBridge: `curl -s http://127.0.0.1:10086/status`
 - Colab CLI: use ADC to skip the Keychain: `colab --auth=adc status`
 
-## Goal mode: keep it going
+## Goal mode: stop asking me whether to continue
 
-Gemini often stops after a small step to ask “continue?” — really annoying when you just want a long task to finish.
+The annoying part of long Gemini Tasks isn't the work — it's how it stops every few steps to ask “want me to keep going?”. Walk away and everything just sits there.
 
-Turn on Goal mode and the helper watches that chat. When Gemini goes quiet (and isn't running a command, waiting on a timer, or showing a permission card), it waits a bit and types `继续` for you. It keeps doing that until Gemini says it's done or blocked, or you stop it.
+Goal mode is basically a babysitter for that chat. Say “开启 goal 模式” in a Tasks chat and Gemini calls the `goal` tool. After that, whenever the chat goes quiet — no command running, no timer waiting, no permission card up — the helper waits a few seconds, drops `继续` into the input box and sends it. It keeps nudging until Gemini says it's done or stuck, or you call it off.
 
-Just say “开启 goal 模式” in a Tasks chat (Gemini calls the `goal` tool). To stop, say “关闭 goal 模式”, or run `gemini-bypass-helper --goal-off` in Terminal. It only watches the chat where you turned it on; switching chats pauses it. Max 200 auto-continues per activation.
+To stop, just say “关闭 goal 模式”, or run `gemini-bypass-helper --goal-off` in Terminal. It only watches the chat where you turned it on, so switching chats won't spam anything else. And there's a hard cap of 200 nudges per activation, in case something goes sideways.
 
 Design doc: [docs/goal-mode-design.md](docs/goal-mode-design.md)
 
