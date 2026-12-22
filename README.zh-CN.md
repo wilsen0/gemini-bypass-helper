@@ -41,7 +41,7 @@ LaunchAgent 每 30 秒检查一次，如果守护进程不在，就通过 `open 
 - `run_command(command, cwd?, timeout_ms?)` — 通过 `/bin/zsh -c` 执行命令，使用真实 `$HOME` 和常见 `PATH`（含 Homebrew、`~/.local/bin` 等）。默认超时 120 秒（上限 600 秒），最多 8 个任务并发；每个命令独立进程组，超时或收到 MCP 取消信号时会干掉整个子进程树。stdout/stderr 各截断在 1 MB（返回最多 20 万字符）。
 - `read_file(path, max_bytes?)` — 读取磁盘任意位置的 UTF-8 文本文件（默认 1 MB，上限 5 MB；拒绝二进制文件）。
 - `write_file(path, content)` — 原子写入 UTF-8 文本文件，父目录不存在会自动创建。
-- `goal(enabled)` — 对当前会话开启/关闭 Goal 自动续跑。
+- `goal(enabled)` — 对当前对话开关 Goal 模式（停了就自动发「继续」）。
 
 如果守护进程未运行，工具调用会自动回退到本地（沙盒内）执行，不会卡死。
 
@@ -95,15 +95,15 @@ gemini-bypass-helper --autoclick --dry-run --once
 - Kimi WebBridge：`curl -s http://127.0.0.1:10086/status`
 - Colab CLI：用 ADC 跳过钥匙串：`colab --auth=adc status`
 
-## Goal 模式（自动续跑）
+## Goal 模式：让它自己接着干
 
-长任务不想一直盯着时，让 Gemini 调用 `goal` 工具传 `enabled: true`（或者直接说“开启 goal 模式”）。守护进程会监督当前对话：只要 Gemini 停下来/空闲，就自动输入并发送「继续」，不用再回答“要不要继续”这类问题；权限卡片仍由自动点击器处理。
+Gemini 干活总爱做一点就停下来问“要不要继续”，长任务一直盯着很烦。
 
-- 调用 `goal(enabled=false)` 停止（Gemini 完成后、卡住需要你决策时、或你叫它停时可以自己调用；兜底也可以运行 `gemini-bypass-helper --goal-off`）。
-- 只监督开启 goal 的那个会话；切到别的对话会自动暂停。
-- 如果 Local Shell 还有命令在跑，或后台有 `sleep`/定时等待类进程没退出，不会自动发送「继续」。
-- 安全上限：单次启用最多自动发送 200 次「继续」。
-- 设计文档：[docs/goal-mode-design.md](docs/goal-mode-design.md)
+开启 Goal 模式后，助手会盯着这个对话：等 Gemini 停下来，并且确认它没在跑命令、没在等定时任务、也没有权限卡片挂着，就过一会儿自动帮你在输入框里发一句「继续」。它会一直这样推着干，直到 Gemini 说完成/卡住，或者你叫停。
+
+用法很简单：在任务对话里说一句“开启 goal 模式”（Gemini 会调用 `goal` 工具）；想停就说“关闭 goal 模式”，或者终端里跑 `gemini-bypass-helper --goal-off`。只盯开启时的那个对话，切走会暂停；一次最多自动发 200 次「继续」。
+
+设计文档：[docs/goal-mode-design.md](docs/goal-mode-design.md)
 
 ## 风险说明
 
