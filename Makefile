@@ -4,7 +4,7 @@ BIN := build/gemini-bypass-helper
 
 build: $(BIN)
 
-SRC := src/main.swift src/autoclick.swift
+SRC := src/main.swift src/autoclick.swift src/goal.swift
 
 $(BIN): $(SRC)
 	@mkdir -p build
