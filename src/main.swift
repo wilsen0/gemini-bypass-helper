@@ -44,7 +44,7 @@ var isAutoclickMode = false       // --autoclick (standalone autoclick loop)
 var noAutoclick = false           // --no-autoclick (daemon without auto-approval)
 var autoclickDryRun = false
 var autoclickOnce = false
-var autoclickIntervalMs = 500
+var autoclickIntervalMs = 2000
 var autoclickBundle = "com.google.GeminiMacOS"
 var autoclickLockPath = "\(HOME)/.local/share/gemini-bypass-helper/autoclick.lock"
 var logPathOverride: String?
@@ -101,7 +101,7 @@ do {
             Auto-clicker options (used with --autoclick, or embedded in --daemon):
               --dry-run          log what would be pressed, never click
               --once             scan once and exit (standalone)
-              --interval MS      poll interval in milliseconds (default 500)
+              --interval MS      poll interval in milliseconds (default 2000)
               --bundle ID        target app bundle id (default com.google.GeminiMacOS)
               --lock PATH        single-instance lock file (standalone)
               --log PATH         override log file path

@@ -14,7 +14,7 @@ import ApplicationServices
 final class Autoclicker {
     struct Config {
         var dryRun: Bool = false
-        var intervalMs: Int = 500
+        var intervalMs: Int = 2000
         var bundle: String = "com.google.GeminiMacOS"
         var lockPath: String = ""
         var runOnce: Bool = false

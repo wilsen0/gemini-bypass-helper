@@ -47,7 +47,7 @@ If the daemon isn't running, tool calls fall back to local (sandboxed) execution
 
 ## How the auto-clicker avoids false clicks
 
-It polls `com.google.GeminiMacOS` every 500ms, scanning only the newest 3 transcript rows (with a 10-row sweep every 10s). Before pressing anything, it walks up the container hierarchy and requires a companion deny button (`Deny`, `Don't allow`, `Cancel`, `Not now`, `No`, plus Simplified Chinese equivalents) in the same card. Buttons outside a permission card are ignored, and deny buttons are never pressed.
+It polls `com.google.GeminiMacOS` every 2s, scanning only the newest 3 transcript rows (with a 10-row sweep every 10s). Before pressing anything, it walks up the container hierarchy and requires a companion deny button (`Deny`, `Don't allow`, `Cancel`, `Not now`, `No`, plus Simplified Chinese equivalents) in the same card. Buttons outside a permission card are ignored, and deny buttons are never pressed.
 
 When a card offers multiple allow options, it prefers:
 

@@ -12,9 +12,9 @@ final class GoalDriver {
     let log: (String) -> Void
     let bundleID = "com.google.GeminiMacOS"
     let maxNudges = 200
-    let idleStableSeconds: TimeInterval = 4.0
-    let minNudgeGap: TimeInterval = 8.0
-    let retryGap: TimeInterval = 15.0
+    let idleStableSeconds: TimeInterval = 10.0
+    let minNudgeGap: TimeInterval = 30.0
+    let retryGap: TimeInterval = 45.0
 
     var activeId: String?
     var boundTitle: String?
@@ -334,7 +334,7 @@ final class GoalDriver {
     func run() {
         while true {
             autoreleasepool { tick() }
-            usleep(1_000_000)
+            usleep(2_000_000)
         }
     }
 }
