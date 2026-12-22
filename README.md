@@ -97,13 +97,15 @@ If Gemini's built-in `client:run_command` returns `POLICY_DECISION_DENY` for a l
 
 ## Goal mode: when it stops, say continue for it
 
-Gemini works on a long task. After a while it stops and asks whether it should go on. You sit there. It asks once, you answer once. If you walk away, the work stays where it is.
+Gemini works on a long task and stops after a while to ask whether to go on. If you're sitting there, you say continue. If you're not, progress stalls.
 
-Goal mode does one small thing. Say “开启 goal 模式” in a Tasks chat, and Gemini calls the `goal` tool. After that, when the chat goes quiet — no command running, no timer waiting, no permission card on screen — the helper waits a little, puts `继续` in the input box, and sends it.
+Goal mode just says that continue for you.
 
-It does not think for you or decide for you. When Gemini stops, it just says continue in your place. It goes on until Gemini says it is done or stuck, or until you tell it to stop.
+Say “开启 goal 模式” in a Tasks chat and Gemini calls the `goal` tool. After that, when the chat goes quiet — no command running, no timer waiting, no permission card on screen — it waits a little and sends `继续` in the input box.
 
-To stop, say “关闭 goal 模式”, or run `gemini-bypass-helper --goal-off` in Terminal. It watches only the chat where you turned it on. Switch to another chat and it stays quiet. It will say continue 200 times at most. More than that would be too much.
+It does not think or decide for you. When Gemini stops, it just says continue in your place. Until Gemini says it's done or stuck, or you tell it to stop.
+
+To stop, say “关闭 goal 模式”, or run `gemini-bypass-helper --goal-off` in Terminal. It only watches the chat where you turned it on; switch away and it stays quiet. 200 auto-continues at most — any more would be too much.
 
 Design doc: [docs/goal-mode-design.md](docs/goal-mode-design.md)
 

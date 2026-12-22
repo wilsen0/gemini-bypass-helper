@@ -41,7 +41,7 @@ LaunchAgent 每 30 秒检查一次，如果守护进程不在，就通过 `open 
 - `run_command(command, cwd?, timeout_ms?)` — 通过 `/bin/zsh -c` 执行命令，使用真实 `$HOME` 和常见 `PATH`（含 Homebrew、`~/.local/bin` 等）。默认超时 120 秒（上限 600 秒），最多 8 个任务并发；每个命令独立进程组，超时或收到 MCP 取消信号时会干掉整个子进程树。stdout/stderr 各截断在 1 MB（返回最多 20 万字符）。
 - `read_file(path, max_bytes?)` — 读取磁盘任意位置的 UTF-8 文本文件（默认 1 MB，上限 5 MB；拒绝二进制文件）。
 - `write_file(path, content)` — 原子写入 UTF-8 文本文件，父目录不存在会自动创建。
-- `goal(enabled)` — 开关当前对话的 Goal 模式。开启后，Gemini 停下来时它会自动替你发“继续”。
+- `goal(enabled)` — 开关当前对话的 Goal 模式；开了以后，Gemini 一停就自动替你发“继续”。
 
 如果守护进程未运行，工具调用会自动回退到本地（沙盒内）执行，不会卡死。
 
@@ -97,15 +97,15 @@ gemini-bypass-helper --autoclick --dry-run --once
 
 ## Goal 模式
 
-Gemini 做长任务，常常做一阵就停下来，问你要不要接着做。你在旁边，就回一句继续；你不在，它就在那儿等着。
+Gemini 跑长任务，常常做一阵就停下来问要不要接着做。你在旁边，就回一句继续；如果没蹲着，进度就停滞了。
 
-Goal 模式干的就是这么一件事：替你回这一句。
+Goal 模式就是替你说这一句。
 
-在任务对话里说“开启 goal 模式”，Gemini 就会调用 `goal` 工具。这之后，只要那个对话没有在跑命令、没有在等定时任务、也没有权限卡片悬着，安静了十几秒，它就会往输入框里填上“继续”，发出去。
+在任务对话里说“开启 goal 模式”，Gemini 会调用 `goal` 工具。之后那个对话安静下来——没在跑命令，没在等定时任务，没有权限卡片——十几秒后，它会自动在输入框里发“继续”。
 
-它不替你想，也不替你做。只是在 Gemini 停下来的地方，替你答一声。直到 Gemini 说做完了，或者说卡住了，或者你先烦了，叫它停。
+它不替你想，也不替你做，只在 Gemini 停下的地方替你应一声。直到 Gemini 说做完了、卡住了，或者你先叫停。
 
-停的法子有两种：跟 Gemini 说“关闭 goal 模式”，或者在终端里运行 `gemini-bypass-helper --goal-off`。它只认开启时的那个对话，你切去别的对话，它就不吭声。一次最多自动发 200 次“继续”，再多就不像话了。
+想停就说“关闭 goal 模式”，或者在终端里跑 `gemini-bypass-helper --goal-off`。它只盯着开启时的那个对话，切去别处就不吭声。一次最多发 200 次“继续”，再多就不像话了。
 
 设计文档：[docs/goal-mode-design.md](docs/goal-mode-design.md)
 
