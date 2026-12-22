@@ -25,6 +25,7 @@ final class GoalDriver {
     var lastSigChange = Date()
     var exhausted = false
     var waitingOnBackground = false
+    var waitingOnScheduled = false
 
     init(statePath: String, log: @escaping (String) -> Void) {
         self.statePath = statePath
@@ -248,6 +249,40 @@ final class GoalDriver {
         lastSig = ""
         lastSigChange = Date()
         exhausted = false
+        waitingOnBackground = false
+        waitingOnScheduled = false
+    }
+
+    func scheduleWaitReason(texts: [String], buttons: [String]) -> String? {
+        let lower = texts.joined(separator: "\n").lowercased()
+        let needles = [
+            "定时任务", "定时轮询", "已排定", "排定", "已排好", "排好", "已安排",
+            "定时检查", "定时执行", "等待期间", "周期性任务", "周期任务",
+            "scheduled task", "scheduled tasks", "recurring task", "one-time task",
+            "one-off task", "poll every", "polling every", "remind me", "reminder"
+        ]
+        if let n = needles.first(where: { lower.contains($0) }) {
+            return "\(n) in transcript"
+        }
+        // Scheduled-task chip buttons in the transcript look like
+        // “轮询 Phase 2e 进度一、2026年12月22日” or include recurrence labels.
+        let zhDate = try? NSRegularExpression(pattern: "、\\s*\\d{4}年\\d{1,2}月\\d{1,2}日")
+        let enDate = try? NSRegularExpression(
+            pattern: "\\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\s+\\d{1,2},\\s*20\\d{2}\\b",
+            options: [.caseInsensitive])
+        for b in buttons {
+            let range = NSRange(b.startIndex..<b.endIndex, in: b)
+            if zhDate?.firstMatch(in: b, range: range) != nil || enDate?.firstMatch(in: b, range: range) != nil {
+                return "scheduled task chip: \(b.prefix(80))"
+            }
+            let lb = b.lowercased()
+            if lb.contains("一次性") || lb.contains("每小时") || lb.contains("每天")
+                || lb.contains("每周") || lb.contains("每月") || lb.contains("recurring")
+                || lb.contains("one-time") || lb.contains("scheduled") {
+                return "scheduled task label: \(b.prefix(80))"
+            }
+        }
+        return nil
     }
 
     func tick() {
@@ -281,12 +316,23 @@ final class GoalDriver {
         if boundTitle == nil { boundTitle = title }
 
         let rows = findTranscriptRows(win) ?? []
-        let recentRows = Array(rows.suffix(3))
+        let scanRows = Array(rows.suffix(6))
         var texts: [String] = []
         var buttons: [String] = []
-        for r in recentRows {
+        var waitTexts: [String] = []
+        var waitButtons: [String] = []
+        let recentStart = max(0, scanRows.count - 3)
+        for (idx, r) in scanRows.enumerated() {
+            var rowTexts: [String] = []
+            var rowButtons: [String] = []
             var budget = 600
-            collectRowInfo(r, budget: &budget, texts: &texts, buttons: &buttons)
+            collectRowInfo(r, budget: &budget, texts: &rowTexts, buttons: &rowButtons)
+            waitTexts.append(contentsOf: rowTexts)
+            waitButtons.append(contentsOf: rowButtons)
+            if idx >= recentStart {
+                texts.append(contentsOf: rowTexts)
+                buttons.append(contentsOf: rowButtons)
+            }
         }
         let sig = fnvHash(texts + buttons)
         if sig != lastSig {
@@ -325,6 +371,20 @@ final class GoalDriver {
             return
         }
         waitingOnBackground = false
+
+        // Gemini itself may be waiting on native Scheduled tasks / polling reminders.
+        if let reason = scheduleWaitReason(texts: waitTexts, buttons: waitButtons) {
+            if !waitingOnScheduled {
+                waitingOnScheduled = true
+                log("waiting for scheduled/polling task: \(reason)")
+            }
+            lastSigChange = Date()
+            return
+        }
+        if waitingOnScheduled {
+            waitingOnScheduled = false
+            log("scheduled/polling wait cleared")
+        }
 
         let now = Date()
         if let ln = lastNudgeAt {

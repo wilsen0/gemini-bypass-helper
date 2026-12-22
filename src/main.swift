@@ -636,7 +636,7 @@ func helperHasActiveJobs() -> Bool {
 
 func timerLikeCommand(_ cmd: String) -> Bool {
     let c = cmd.lowercased()
-    let needles = ["sleep", "while ", "until ", "watch ", "crontab", "launchctl", "schedule", "pmset", "timer", " at "]
+    let needles = ["sleep", "while ", "until ", "watch ", "crontab", "launchctl", "schedule", "pmset", "timer", " at ", "poll", "interval", "timeout ", "tail -f", "retry", "repeat", "每隔", "轮询", "定时"]
     return needles.contains { c.contains($0) }
 }
 
