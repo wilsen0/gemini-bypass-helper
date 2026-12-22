@@ -41,7 +41,7 @@ Open **More -> Customize -> Connected apps -> Customize -> Local MCP** and add:
 - `run_command(command, cwd?, timeout_ms?)` — runs `/bin/zsh -c` with your real `$HOME` and standard `PATH` (Homebrew, `~/.local/bin`, etc.). Default timeout is 120s (max 600s), up to 8 concurrent jobs. Each command runs in its own process group so timeouts and MCP cancellations kill child trees cleanly. Output is capped at 1 MB per stream (200k chars returned).
 - `read_file(path, max_bytes?)` — reads a UTF-8 text file anywhere on disk (default 1 MB, max 5 MB; rejects binary files).
 - `write_file(path, content)` — atomically writes a UTF-8 text file, creating parent directories if needed.
-- `goal(enabled)` — turns Goal mode on/off for the current chat (auto-sends “继续” when Gemini stops).
+- `goal(enabled)` — turns Goal mode on/off for this chat. When Gemini stops, it says continue for you.
 
 If the daemon isn't running, tool calls fall back to local (sandboxed) execution instead of hanging.
 
@@ -95,13 +95,15 @@ If Gemini's built-in `client:run_command` returns `POLICY_DECISION_DENY` for a l
 - Kimi WebBridge: `curl -s http://127.0.0.1:10086/status`
 - Colab CLI: use ADC to skip the Keychain: `colab --auth=adc status`
 
-## Goal mode: stop asking me whether to continue
+## Goal mode: when it stops, say continue for it
 
-The annoying part of long Gemini Tasks isn't the work — it's how it stops every few steps to ask “want me to keep going?”. Walk away and everything just sits there.
+Gemini works on a long task. After a while it stops and asks whether it should go on. You sit there. It asks once, you answer once. If you walk away, the work stays where it is.
 
-Goal mode is basically a babysitter for that chat. Say “开启 goal 模式” in a Tasks chat and Gemini calls the `goal` tool. After that, whenever the chat goes quiet — no command running, no timer waiting, no permission card up — the helper waits a few seconds, drops `继续` into the input box and sends it. It keeps nudging until Gemini says it's done or stuck, or you call it off.
+Goal mode does one small thing. Say “开启 goal 模式” in a Tasks chat, and Gemini calls the `goal` tool. After that, when the chat goes quiet — no command running, no timer waiting, no permission card on screen — the helper waits a little, puts `继续` in the input box, and sends it.
 
-To stop, just say “关闭 goal 模式”, or run `gemini-bypass-helper --goal-off` in Terminal. It only watches the chat where you turned it on, so switching chats won't spam anything else. And there's a hard cap of 200 nudges per activation, in case something goes sideways.
+It does not think for you or decide for you. When Gemini stops, it just says continue in your place. It goes on until Gemini says it is done or stuck, or until you tell it to stop.
+
+To stop, say “关闭 goal 模式”, or run `gemini-bypass-helper --goal-off` in Terminal. It watches only the chat where you turned it on. Switch to another chat and it stays quiet. It will say continue 200 times at most. More than that would be too much.
 
 Design doc: [docs/goal-mode-design.md](docs/goal-mode-design.md)
 
