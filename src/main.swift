@@ -956,30 +956,11 @@ let toolList: [[String: Any]] = [
     ],
     [
         "name": "goal",
-        "description": """
-        开启/关闭当前对话的 Goal 自动续跑模式（Goal mode）。\
-        Goal mode is run by a background daemon: while enabled for this conversation, whenever the chat goes idle \
-        (no permission card, no running Local Shell command, no active background wait, no active Gemini scheduled \
-        polling task), the daemon automatically types and sends “继续” for the user. The state persists across turns; \
-        calling enabled=true again only rebinds supervision to the current conversation.\n\n\
-        何时调用 enabled=true：\n\
-        - 用户说“开启 goal 模式”“别关 goal / 保持 goal”“自动继续 / 自动推进 / 持续监督”“自己继续直到完成 / 直到做完”，\
-          或英文 “turn on goal mode / keep goal on / auto-continue / keep going until done” 等。\n\
-        - 用户交给你一个需要多轮推进的长任务，且不希望每轮都由用户确认继续。\n\
-        开启后保持开启，不要每个回合重复调用 true。即使用户要求你设置定时轮询、等待或后台任务，也保持 goal 开启。\n\n\
-        何时调用 enabled=false：\n\
-        - 整个任务真正完成并交付；\n\
-        - 确实卡住，必须由用户决策或补充信息；\n\
-        - 用户明确要求关闭 / 停止 Goal 或自动继续。\n\
-        不要因为“刚创建了定时任务 / 正在轮询 / 在等后台命令 / 刚完成一个子步骤”就调用 enabled=false——\
-        daemon 已经会在定时轮询、后台等待和命令执行期间自动暂停发送，等它们结束后再继续。\n\
-        普通闲聊、单步小任务且用户没有提到 goal 时，不要调用此工具。\n\n\
-        Returns whether Goal mode is now enabled or disabled.
-        """,
+        "description": "goal旨在提升长程任务中的连续性和可靠性，在无需停下的节点自动发送继续让你继续推进。当用户提及或明确要求使用goal时使用。goal的内容应当是一个大阶段的任务目标，仅当此目标实现或遇到不可解决的阻碍时你可以主动停止",
         "inputSchema": [
             "type": "object",
             "properties": [
-                "enabled": ["type": "boolean", "description": "true = 开启/重新绑定当前对话的自动续跑（保持开启直到显式关闭）；false = 仅在任务完成、卡住需用户决策或用户要求停止时关闭。"],
+                "enabled": ["type": "boolean", "description": "true = 开启当前对话的 goal；false = 仅当大阶段目标实现或遇到不可解决的阻碍时关闭。"],
             ],
             "required": ["enabled"],
         ],
