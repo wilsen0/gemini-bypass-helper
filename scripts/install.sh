@@ -12,7 +12,7 @@ BIN="$REPO_DIR/build/gemini-bypass-helper"
 if [ ! -x "$BIN" ]; then
   echo "==> building"
   mkdir -p "$REPO_DIR/build"
-  swiftc -O "$REPO_DIR/src/main.swift" "$REPO_DIR/src/autoclick.swift" -o "$BIN"
+  swiftc -O "$REPO_DIR"/src/*.swift -o "$BIN"
 fi
 
 # Migrate from the old standalone gemini-autoclick installation, if present.
@@ -27,8 +27,10 @@ install -m 755 "$BIN" "$INSTALL_DIR/gemini-bypass-helper"
 install -m 755 "$BIN" "$INSTALL_DIR/gemini-bypass-helper-daemon"
 install -m 755 "$REPO_DIR/scripts/ensure-helper.sh" "$INSTALL_DIR/ensure-helper.sh"
 install -m 755 "$REPO_DIR/scripts/start-helper.command" "$INSTALL_DIR/start-helper.command"
+install -m 755 "$REPO_DIR/scripts/gemini-ctl.py" "$INSTALL_DIR/gemini-ctl.py"
 ln -sf "$INSTALL_DIR/gemini-bypass-helper" "$BIN_DIR/gemini-bypass-helper"
 ln -sf "$INSTALL_DIR/gemini-bypass-helper-daemon" "$BIN_DIR/gemini-bypass-helper-daemon"
+ln -sf "$INSTALL_DIR/gemini-ctl.py" "$BIN_DIR/gemini-ctl"
 
 echo "==> writing $AGENT_PLIST"
 cat > "$AGENT_PLIST" <<PLIST

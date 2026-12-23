@@ -74,6 +74,27 @@ gemini-bypass-helper --autoclick --dry-run --once
 - `gemini-bypass-helper-daemon.log` — 守护进程 + 自动点击日志（超过 2 MB 自动轮转）
 - `gemini-bypass-helper-daemon.launchd.log` — LaunchAgent 拉起日志
 
+### 管理本地 MCP、Skill 和 Feature Flag
+
+安装时会一起装上 `gemini-ctl`：
+
+```sh
+gemini-ctl status                              # 查看守护进程、Gemini、MCP 存储/配置、本地 skill
+gemini-ctl mcp list                            # 列出所有本地 MCP Server 和工具
+gemini-ctl mcp sync                            # 从二进制刷新 Local Shell 的工具缓存
+gemini-ctl mcp config-validate                 # 检查 ~/.gemini/config/mcp_config.json
+gemini-ctl skills list
+gemini-ctl skills validate ~/.gemini/config/skills/local-shell
+gemini-ctl skills add /path/to/skill-folder
+gemini-ctl skills remove local-shell
+gemini-ctl backup                              # 备份偏好设置、MCP 存储/配置和 skill 到 /tmp
+gemini-ctl flags list
+gemini-ctl flags set enableClientSideSkills true   # 需要重启 Gemini，服务端配置可能覆盖
+
+```
+
+Gemini 自己的 Skill 页面管理的是装到 Google 账号里的 skill；放在 `~/.gemini/config/skills` 下的文件夹不会被 macOS App 自动扫描。要让 Gemini 立刻看到某个 skill，需要在 Skill 页面上传/创建。`mcp sync` 和修改 MCP 存储后需要重启 Gemini。`flags set` 会把账号级 Feature Flag 写进 `~/Library/Preferences/com.google.GeminiMacOS.plist`，写入前自动备份；用 `gemini-ctl flags unset <name>` 可以撤销覆盖。
+
 ### 报 `not-found` / Local Shell 没连上
 
 如果任务对话里提示 `custom_local_mcp__local-xxxx:Bash` 之类的工具 `not-found`：

@@ -74,6 +74,27 @@ Logs live in `~/Library/Logs/`:
 - `gemini-bypass-helper-daemon.log` — daemon + auto-clicker (rotates at 2 MB)
 - `gemini-bypass-helper-daemon.launchd.log` — LaunchAgent wrapper output
 
+### Manage local MCP, skills and feature flags
+
+`gemini-ctl` is installed next to the helper:
+
+```sh
+gemini-ctl status                              # daemon, Gemini, MCP store/config, local skills
+gemini-ctl mcp list                            # all local MCP servers and their tools
+gemini-ctl mcp sync                            # refresh Local Shell tool cache from the binary
+gemini-ctl mcp config-validate                 # check ~/.gemini/config/mcp_config.json
+gemini-ctl skills list
+gemini-ctl skills validate ~/.gemini/config/skills/local-shell
+gemini-ctl skills add /path/to/skill-folder
+gemini-ctl skills remove local-shell
+gemini-ctl backup                              # back up prefs, MCP store/config and skills to /tmp
+gemini-ctl flags list
+gemini-ctl flags set enableClientSideSkills true   # restart Gemini; server config may overwrite it
+
+```
+
+Gemini's own Skills page manages skills installed in your Google account; a folder under `~/.gemini/config/skills` is not automatically scanned by the macOS app. Use the Skills page to upload/create a skill if you need Gemini to see it immediately. `mcp sync` and store edits require restarting Gemini. `flags set` writes account-scoped feature flags to `~/Library/Preferences/com.google.GeminiMacOS.plist` and backs up first; use `gemini-ctl flags unset <name>` to remove an override.
+
 ### "not-found" / Local Shell not connected
 
 If a Tasks chat says a tool like `custom_local_mcp__local-xxxx:Bash` is `not-found`:

@@ -11,6 +11,8 @@ $(BIN): $(SRC)
 	swiftc -O $(SRC) -o $(BIN)
 
 test: build
+	python3 -m py_compile scripts/gemini-ctl.py
+	python3 scripts/gemini-ctl.py skills list >/dev/null
 	printf '%s\n' \
 	  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
 	  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
