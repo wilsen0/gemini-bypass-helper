@@ -38,11 +38,11 @@ LaunchAgent 每 30 秒检查一次，如果守护进程不在，就通过 `open 
 
 ## MCP 暴露的工具
 
-- `Bash(command, timeout?, description?)` — 按 `gemini-bridge` 的 Claude Code 风格 Bash 契约微调：通过 `bash -c` 在沙盒外执行，使用过滤后的开发/会话环境变量并记住 cwd。同步等待命令结束或 `timeout` 到期（默认 120 秒，上限 600 秒）；输出按 16 KB 尾部返回，并给出总字节数和截断标记。长期运行的服务请用 `nohup ... &`。
-- `Read(file_path, offset?, limit?, pages?, allow_large?)` — 从 `gemini-bridge` 原样复刻的 Read 工具：带行号文本、`offset`/`limit`、图片、PDF（依赖 `pdftotext`）和 Jupyter notebook；默认 8 MiB、`allow_large` 可到 64 MiB；记录读取状态用于过期写入校验。
-- `Write(file_path, content)` — 原子写入 UTF-8（≤8 MiB），自动建父目录、保留文件权限；已有文件必须先 Read，且改动过会拒绝覆盖。
-- `Edit(file_path, old_string, new_string, replace_all?)` — 精确字符串替换：要求唯一匹配、支持 `replace_all`、保留 CRLF、Read 前置与过期校验；`old_string=""` 可新建文件。
-- `goal(enabled)` — 开关当前对话的 Goal 模式；开了以后，Gemini 一停就自动替你发“继续”。
+- `Bash(command, timeout?, description?)` — **为什么需要：** Gemini 内置命令工具受沙盒限制，Bash 用来在沙盒外跑任意本机命令（网络、进程控制、回环服务、钥匙串/ADC CLI）。按 `gemini-bridge` 契约微调：`bash -c`、过滤后的开发/会话环境变量、记住 cwd；同步等到结束或 `timeout`（默认 120 秒，上限 600 秒），返回 16 KB 尾部输出；长期服务用 `nohup ... &`。
+- `Read(file_path, offset?, limit?, pages?, allow_large?)` — **为什么需要：** 比 `cat` 更稳也更省 token：带行号、分段读取、图片、PDF（依赖 `pdftotext`）和 Jupyter notebook；同时记录读取状态，让 Write/Edit 能拒绝过期文件。默认 8 MiB，`allow_large` 可到 64 MiB。
+- `Write(file_path, content)` — **为什么需要：** 新建或整文件重写时不走 shell 重定向那套坑：原子写入 UTF-8（≤8 MiB）、自动建父目录、保留文件权限；已有文件必须先 Read，改动过就拒绝覆盖。
+- `Edit(file_path, old_string, new_string, replace_all?)` — **为什么需要：** 改已有文件只发改动部分，不用整文件重写：要求唯一精确匹配、支持 `replace_all`、保留 CRLF、Read 前置与过期校验；`old_string=""` 可新建文件。
+- `goal(enabled)` — **为什么需要：** 长任务没人盯着时，Gemini 一停下来问“要不要继续”就卡住了；Goal 模式让守护进程在它空闲时自动发「继续」，直到任务完成或你叫停。
 
 如果守护进程未运行，工具调用会自动回退到本地（沙盒内）执行，不会卡死。
 

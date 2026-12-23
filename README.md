@@ -38,11 +38,11 @@ Open **More -> Customize -> Connected apps -> Customize -> Local MCP** and add:
 
 ## MCP tools
 
-- `Bash(command, timeout?, description?)` — Claude Code style Bash contract adapted from `gemini-bridge`: runs `bash -c` unsandboxed with a filtered dev/session environment and persistent cwd. Runs synchronously until exit or `timeout` (default 120s, max 600s); output is returned as 16 KB tails with total bytes/truncation flags. Use `nohup ... &` for long-running servers.
-- `Read(file_path, offset?, limit?, pages?, allow_large?)` — Claude Code style Read contract from `gemini-bridge`: line-numbered text, `offset`/`limit`, images, PDFs (via `pdftotext`), and Jupyter notebooks; 8 MiB default / 64 MiB with `allow_large`; tracks read state for stale-write checks.
-- `Write(file_path, content)` — atomic UTF-8 write (≤8 MiB), creates parent directories, preserves file mode; existing files must have been Read first and fail if changed since that Read.
-- `Edit(file_path, old_string, new_string, replace_all?)` — exact string replacement with unique-match requirement, `replace_all`, CRLF preservation, read-before-edit and stale-file checks; `old_string=""` creates a new file.
-- `goal(enabled)` — turns Goal mode on/off for this chat. When Gemini stops, it says continue for you.
+- `Bash(command, timeout?, description?)` — **why:** Gemini's built-in command tool is sandboxed; Bash runs any local command outside it (network, process control, loopback services, Keychain/ADC CLIs). Adapted from `gemini-bridge`: `bash -c` with filtered dev/session env and persistent cwd, synchronous until exit or `timeout` (default 120s, max 600s), 16 KB output tails; use `nohup ... &` for long-running servers.
+- `Read(file_path, offset?, limit?, pages?, allow_large?)` — **why:** structured reading is safer and cheaper than `cat`: line numbers, ranges, images, PDFs (`pdftotext`) and Jupyter notebooks; also records read state so Write/Edit can reject stale files. 8 MiB default / 64 MiB with `allow_large`.
+- `Write(file_path, content)` — **why:** create or fully replace a file without shell redirection traps: atomic UTF-8 write (≤8 MiB), auto parent dirs, preserves file mode; existing files must have been Read first and fail if changed since that Read.
+- `Edit(file_path, old_string, new_string, replace_all?)` — **why:** modify existing files by sending only the diff instead of rewriting the whole file: exact unique match, `replace_all`, CRLF preservation, read-before-edit and stale-file checks; `old_string=""` creates a new file.
+- `goal(enabled)` — **why:** long unattended runs otherwise stall whenever Gemini stops to ask “continue?”; Goal mode makes the daemon send `继续` automatically until the task is done or the user stops it.
 
 If the daemon isn't running, tool calls fall back to local (sandboxed) execution instead of hanging.
 
