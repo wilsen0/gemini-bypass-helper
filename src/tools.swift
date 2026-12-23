@@ -780,7 +780,7 @@ func executeEditTool(args: [String: Any]) throws -> ToolResult {
     return ToolResult.ok("The file \(path) has been updated successfully.\(TOOL_FILE_STATE_SUFFIX)")
 }
 
-// MARK: - Bash + command jobs
+// MARK: - Bash (synchronous)
 
 let BASH_ENV_ALLOW: [String] = [
     "HOME", "PATH", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE",
@@ -799,12 +799,7 @@ let BASH_ENV_ALLOW: [String] = [
 let BASH_ENV_DENY_MARKERS = ["TOKEN", "SECRET", "PASSWORD", "API_KEY", "ACCESS_KEY", "PRIVATE_KEY"]
 let BASH_TIMEOUT_DEFAULT = 120_000.0
 let BASH_TIMEOUT_MAX = 600_000.0
-let BASH_FOREGROUND_WAIT_CAP = 20.0
-let BASH_STATUS_WAIT_MAX = 35.0
-let BASH_LOG_LIMIT = 256_000
 let BASH_DEFAULT_TAIL = 16_000
-let BASH_MAX_ACTIVE = 6
-let BASH_MAX_HISTORY = 48
 let BASH_WRAPPER = """
 __gb_cmd=$1
 __gb_start=$2
@@ -841,364 +836,178 @@ func bashChildEnvironment() -> [String: String] {
     return env
 }
 
-final class BashJob {
-    let id: String
-    let cwd: String
-    let background: Bool
-    let timeoutSeconds: Double?
-    let started = Date()
-    let pid: pid_t
-    let outPath: String
-    let errPath: String
-    let cwdFile: String
-    let trackCwd: Bool
-    var exitCode: Int?
-    var finished: Date?
-    var stopReason: String?
-    var reaped = false
-    var done = false
-    var terminatedAt: Date?
-    var groupKillAt: Date?
-    var cwdHandled = false
-
-    init(id: String, cwd: String, background: Bool, timeoutSeconds: Double?, pid: pid_t,
-         outPath: String, errPath: String, cwdFile: String, trackCwd: Bool) {
-        self.id = id; self.cwd = cwd; self.background = background
-        self.timeoutSeconds = timeoutSeconds; self.pid = pid
-        self.outPath = outPath; self.errPath = errPath
-        self.cwdFile = cwdFile; self.trackCwd = trackCwd
+final class BashCwdState {
+    static let shared = BashCwdState()
+    private let lock = NSLock()
+    private var cwd: String = HOME
+    func get() -> String {
+        lock.lock(); defer { lock.unlock() }
+        return cwd
+    }
+    func set(_ value: String) {
+        lock.lock(); defer { lock.unlock() }
+        cwd = value
     }
 }
 
-final class BashJobManager {
-    static let shared = BashJobManager()
-    private let lock = NSLock()
-    private var jobs: [String: BashJob] = [:]
-    private var order: [String] = []
-    private var currentCwd: String = HOME
-    private var timer: DispatchSourceTimer?
-    private var lastSignalCheck: [String: Date] = [:]
+func bashReadTail(path: String, tailBytes: Int) -> (text: String, total: Int, truncated: Bool) {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+          let total = (attrs[.size] as? NSNumber)?.intValue else {
+        return ("", 0, false)
+    }
+    guard total > 0, let fh = FileHandle(forReadingAtPath: path) else { return ("", total, false) }
+    defer { try? fh.close() }
+    let take = min(max(0, tailBytes), total)
+    let start = UInt64(total - take)
+    do {
+        try fh.seek(toOffset: start)
+        let data = try fh.read(upToCount: take) ?? Data()
+        return (String(decoding: data, as: UTF8.self), total, total > take)
+    } catch {
+        return ("", total, total > take)
+    }
+}
 
-    init() {
-        let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        t.schedule(deadline: .now() + 0.05, repeating: 0.05, leeway: .milliseconds(10))
-        t.setEventHandler { [weak self] in self?.reapAll() }
-        t.resume()
-        timer = t
+func executeBashSync(args: [String: Any], cancelPath: String?) throws -> ToolResult {
+    let command = argString(args, "command")
+    if command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || command.contains("\0") {
+        throw ToolError("Provide a non-empty shell command without NUL characters.")
+    }
+    let timeoutMs = argDouble(args, "timeout", default: BASH_TIMEOUT_DEFAULT) ?? BASH_TIMEOUT_DEFAULT
+    if timeoutMs <= 0 || timeoutMs > BASH_TIMEOUT_MAX {
+        throw ToolError("timeout must be > 0 and <= 600000")
+    }
+    let timeoutSeconds = timeoutMs / 1000.0
+
+    var cwd = BashCwdState.shared.get()
+    var isDir: ObjCBool = false
+    if !FileManager.default.fileExists(atPath: cwd, isDirectory: &isDir) || !isDir.boolValue {
+        cwd = HOME
     }
 
-    func hasActiveJobs() -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        return jobs.values.contains { !$0.done }
+    let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    let tmp = NSTemporaryDirectory()
+    let outPath = tmp + "gb-bash-\(id).out"
+    let errPath = tmp + "gb-bash-\(id).err"
+    let cwdFile = tmp + ".gb-cwd-\(id)"
+    FileManager.default.createFile(atPath: outPath, contents: nil, attributes: [.posixPermissions: NSNumber(value: 0o600)])
+    FileManager.default.createFile(atPath: errPath, contents: nil, attributes: [.posixPermissions: NSNumber(value: 0o600)])
+    FileManager.default.createFile(atPath: cwdFile, contents: nil, attributes: [.posixPermissions: NSNumber(value: 0o600)])
+    defer {
+        try? FileManager.default.removeItem(atPath: outPath)
+        try? FileManager.default.removeItem(atPath: errPath)
+        try? FileManager.default.removeItem(atPath: cwdFile)
     }
 
-    private func killGroup(_ pid: pid_t, _ sig: Int32) {
-        if pid > 0 { _ = Darwin.kill(-pid, sig) }
+    let bashBin = FileManager.default.isExecutableFile(atPath: "/bin/bash") ? "/bin/bash" : "/bin/sh"
+    let argv = ["-c", BASH_WRAPPER, bashBin, command, cwd, cwdFile]
+    let (pid, spawnErr) = spawnProcess(executable: bashBin, arguments: argv,
+                                       environment: bashChildEnvironment(), cwd: cwd,
+                                       outPath: outPath, errPath: errPath)
+    if let e = spawnErr { throw ToolError("failed to launch: \(e)") }
+
+    let started = Date()
+    let deadline = started.addingTimeInterval(timeoutSeconds)
+    var status: Int32 = 0
+    var reaped = false
+    var timedOut = false
+    var cancelled = false
+    while true {
+        if let cp = cancelPath, FileManager.default.fileExists(atPath: cp) {
+            cancelled = true
+            break
+        }
+        let r = waitpid(pid, &status, WNOHANG)
+        if r == pid { reaped = true; break }
+        if r < 0 {
+            if errno == EINTR { continue }
+            reaped = true
+            break
+        }
+        if Date() >= deadline {
+            timedOut = true
+            break
+        }
+        usleep(20_000)
     }
-
-    private func parseStatus(_ status: Int32) -> Int {
-        let sig = status & 0x7f
-        if sig == 0 { return Int((status >> 8) & 0xff) }
-        return -Int(sig)
-    }
-
-    private func finalizeCwdIfNeeded(_ job: BashJob) {
-        if job.cwdHandled { return }
-        job.cwdHandled = true
-        if job.trackCwd, job.exitCode == 0, job.stopReason == nil {
-            if let text = try? String(contentsOfFile: job.cwdFile, encoding: .utf8) {
-                let p = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                var isDir: ObjCBool = false
-                if !p.isEmpty, FileManager.default.fileExists(atPath: p, isDirectory: &isDir), isDir.boolValue {
-                    let resolved = URL(fileURLWithPath: p).resolvingSymlinksInPath().path
-                    var d: ObjCBool = false
-                    if FileManager.default.fileExists(atPath: resolved, isDirectory: &d), d.boolValue {
-                        currentCwd = resolved
-                    }
-                }
-            }
-        }
-        try? FileManager.default.removeItem(atPath: job.cwdFile)
-    }
-
-    private func finishIfReapedLocked(_ job: BashJob, now: Date) {
-        if let killAt = job.groupKillAt, now >= killAt {
-            _ = Darwin.kill(-job.pid, SIGKILL)
-            job.groupKillAt = nil
-        }
-        if job.exitCode == nil && !job.reaped {
-            var status: Int32 = 0
-            let r = waitpid(job.pid, &status, WNOHANG)
-            if r == job.pid {
-                job.reaped = true
-                job.exitCode = parseStatus(status)
-                job.finished = Date()
-                _ = Darwin.kill(-job.pid, SIGTERM)
-                job.groupKillAt = Date().addingTimeInterval(0.5)
-                finalizeCwdIfNeeded(job)
-            } else if r < 0 && errno == ECHILD {
-                job.reaped = true
-                job.exitCode = job.exitCode ?? -1
-                job.finished = Date()
-                finalizeCwdIfNeeded(job)
-            }
-        }
-        if job.reaped && !job.done {
-            job.done = true
-        }
-    }
-
-    private func reapAll() {
-        lock.lock()
-        let now = Date()
-        for id in order {
-            guard let job = jobs[id], !job.done else { continue }
-            if !job.reaped {
-                if job.timeoutSeconds != nil && !job.background && job.stopReason == nil {
-                    if let t = job.timeoutSeconds, now.timeIntervalSince(job.started) >= t {
-                        job.stopReason = "timed_out"
-                        killGroup(job.pid, SIGTERM)
-                        job.terminatedAt = now
-                    }
-                }
-                if job.stopReason != nil, job.terminatedAt == nil {
-                    killGroup(job.pid, SIGTERM)
-                    job.terminatedAt = now
-                }
-                if let termAt = job.terminatedAt, now.timeIntervalSince(termAt) >= 1.0 {
-                    killGroup(job.pid, SIGKILL)
-                }
-            }
-            finishIfReapedLocked(job, now: now)
-            if job.reaped && job.done {
-                // keep bounded history
-                let finishedIDs = order.filter { jobs[$0]?.done == true }
-                if finishedIDs.count > BASH_MAX_HISTORY {
-                    for old in finishedIDs.prefix(finishedIDs.count - BASH_MAX_HISTORY) {
-                        if let j = jobs.removeValue(forKey: old) {
-                            try? FileManager.default.removeItem(atPath: j.outPath)
-                            try? FileManager.default.removeItem(atPath: j.errPath)
-                            try? FileManager.default.removeItem(atPath: j.cwdFile)
-                        }
-                        order.removeAll { $0 == old }
-                    }
-                }
-            }
-        }
-        lock.unlock()
-    }
-
-    private func readTail(path: String, tailBytes: Int) -> (text: String, total: Int, truncated: Bool) {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-              let total = (attrs[.size] as? NSNumber)?.intValue else {
-            return ("", 0, false)
-        }
-        guard total > 0, let fh = FileHandle(forReadingAtPath: path) else { return ("", total, false) }
-        defer { try? fh.close() }
-        let take = min(max(0, tailBytes), total)
-        let start = UInt64(total - take)
-        do {
-            try fh.seek(toOffset: start)
-            let data = try fh.read(upToCount: take) ?? Data()
-            return (String(decoding: data, as: UTF8.self), total, total > take)
-        } catch {
-            return ("", total, total > take)
-        }
-    }
-
-    private func resultLocked(_ job: BashJob, tailBytes: Int) -> [String: Any] {
-        let state: String
-        if job.done {
-            state = job.stopReason ?? (job.exitCode == 0 ? "succeeded" : "failed")
-        } else {
-            state = "running"
-        }
-        let out = readTail(path: job.outPath, tailBytes: tailBytes)
-        let err = readTail(path: job.errPath, tailBytes: tailBytes)
-        let end = job.finished ?? Date()
-        let elapsed = (end.timeIntervalSince(job.started) * 1000).rounded() / 1000
-        var hint: Any = NSNull()
-        if state == "running" {
-            hint = job.background
-                ? "Background job started. Do not poll it; call command_status only when you need output or completion."
-                : "Command still running. Call command_status(job_id, wait_seconds=35) until state != running."
-        } else if state == "timed_out" {
-            if let t = job.timeoutSeconds {
-                hint = "Command timed out after \(String(format: "%g", t))s and was stopped. Re-run with a larger timeout or use run_in_background=true."
-            } else {
-                hint = "Command timed out and was stopped."
-            }
-        } else if out.truncated || err.truncated {
-            hint = "Output was truncated (stdout \(out.total) bytes, stderr \(err.total) bytes). Re-run a narrower command (head, sed -n, rg) or call command_status with tail_bytes up to 256000."
-        }
-        var exitValue: Any = NSNull()
-        if job.done, let code = job.exitCode { exitValue = code }
-        return [
-            "job_id": job.id,
-            "project": "local",
-            "cwd": job.cwd,
-            "state": state,
-            "exit_code": exitValue,
-            "stdout_tail": out.text,
-            "stderr_tail": err.text,
-            "elapsed_seconds": elapsed,
-            "stdout_total_bytes": out.total,
-            "stderr_total_bytes": err.total,
-            "stdout_truncated": out.truncated,
-            "stderr_truncated": err.truncated,
-            "hint": hint,
-        ]
-    }
-
-    private func resultFor(_ job: BashJob, tailBytes: Int = BASH_DEFAULT_TAIL) -> [String: Any] {
-        lock.lock(); defer { lock.unlock() }
-        return resultLocked(job, tailBytes: tailBytes)
-    }
-
-    private func isDone(_ id: String) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        return jobs[id]?.done ?? true
-    }
-
-    func bash(args: [String: Any], cancelPath: String?) throws -> ToolResult {
-        let command = argString(args, "command")
-        if command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || command.contains("\0") {
-            throw ToolError("Provide a non-empty shell command without NUL characters.")
-        }
-        let timeoutMs = argDouble(args, "timeout", default: BASH_TIMEOUT_DEFAULT) ?? BASH_TIMEOUT_DEFAULT
-        if timeoutMs <= 0 || timeoutMs > BASH_TIMEOUT_MAX {
-            throw ToolError("timeout must be > 0 and <= 600000")
-        }
-        let runInBackground = argBool(args, "run_in_background", default: false)
-        let timeoutSeconds = timeoutMs / 1000.0
-        let waitSeconds = min(timeoutSeconds, BASH_FOREGROUND_WAIT_CAP)
-
-        lock.lock()
-        let active = jobs.values.filter { !$0.done }.count
-        lock.unlock()
-        if active >= BASH_MAX_ACTIVE {
-            throw ToolError("Too many commands are running. Stop a job and retry.")
-        }
-
-        lock.lock()
-        var cwd = currentCwd
-        lock.unlock()
-        var isDir: ObjCBool = false
-        if !FileManager.default.fileExists(atPath: cwd, isDirectory: &isDir) || !isDir.boolValue {
-            cwd = HOME
-        }
-        let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let tmp = NSTemporaryDirectory()
-        let outPath = tmp + "gb-bash-\(id).out"
-        let errPath = tmp + "gb-bash-\(id).err"
-        let cwdFile = tmp + ".gb-cwd-\(id)"
-        FileManager.default.createFile(atPath: outPath, contents: nil, attributes: [.posixPermissions: NSNumber(value: 0o600)])
-        FileManager.default.createFile(atPath: errPath, contents: nil, attributes: [.posixPermissions: NSNumber(value: 0o600)])
-        FileManager.default.createFile(atPath: cwdFile, contents: nil, attributes: [.posixPermissions: NSNumber(value: 0o600)])
-
-        let bashBin = FileManager.default.isExecutableFile(atPath: "/bin/bash") ? "/bin/bash" : "/bin/sh"
-        let argv: [String]
-        let trackCwd = !runInBackground
-        if trackCwd {
-            argv = ["-c", BASH_WRAPPER, bashBin, command, cwd, cwdFile]
-        } else {
-            argv = ["-c", command]
-        }
-        let (pid, spawnErr) = spawnProcess(executable: bashBin, arguments: argv,
-                                           environment: bashChildEnvironment(), cwd: cwd,
-                                           outPath: outPath, errPath: errPath)
-        if let e = spawnErr {
-            try? FileManager.default.removeItem(atPath: outPath)
-            try? FileManager.default.removeItem(atPath: errPath)
-            try? FileManager.default.removeItem(atPath: cwdFile)
-            throw ToolError("failed to launch: \(e)")
-        }
-        let job = BashJob(id: id, cwd: cwd, background: runInBackground,
-                          timeoutSeconds: runInBackground ? nil : timeoutSeconds,
-                          pid: pid, outPath: outPath, errPath: errPath,
-                          cwdFile: cwdFile, trackCwd: trackCwd)
-        lock.lock()
-        jobs[id] = job
-        order.append(id)
-        lock.unlock()
-
-        if runInBackground {
-            let d = resultFor(job)
-            return ToolResult.json(d)
-        }
-
-        let waitEnd = Date().addingTimeInterval(waitSeconds)
-        while Date() < waitEnd {
-            if let cp = cancelPath, FileManager.default.fileExists(atPath: cp) {
-                _ = self.stopJobID(id, reason: "cancelled", tailBytes: BASH_DEFAULT_TAIL)
-                break
-            }
-            if isDone(id) { break }
+    if !reaped {
+        _ = Darwin.kill(-pid, SIGTERM)
+        let grace = Date().addingTimeInterval(0.4)
+        while Date() < grace {
+            let r = waitpid(pid, &status, WNOHANG)
+            if r == pid || r < 0 { reaped = true; break }
             usleep(20_000)
         }
-        if !isDone(id) && waitSeconds + 0.001 >= timeoutSeconds {
-            _ = self.stopJobID(id, reason: "timed_out", tailBytes: BASH_DEFAULT_TAIL)
-        }
-        let d = resultFor(job)
-        return ToolResult.json(d)
-    }
-
-    func status(args: [String: Any]) throws -> ToolResult {
-        let jobID = argString(args, "job_id")
-        let tailBytes = min(max(argInt(args, "tail_bytes", default: BASH_DEFAULT_TAIL) ?? BASH_DEFAULT_TAIL, 1), BASH_LOG_LIMIT)
-        let wait = min(max(argDouble(args, "wait_seconds", default: 0) ?? 0, 0), BASH_STATUS_WAIT_MAX)
-        lock.lock()
-        guard let job = jobs[jobID] else {
-            lock.unlock()
-            throw ToolError("Unknown command job for this connection.")
-        }
-        lock.unlock()
-        if wait > 0 {
-            let deadline = Date().addingTimeInterval(wait)
-            while Date() < deadline && !isDone(jobID) {
-                usleep(25_000)
+        if !reaped {
+            _ = Darwin.kill(-pid, SIGKILL)
+            let hard = Date().addingTimeInterval(2.0)
+            while Date() < hard {
+                let r = waitpid(pid, &status, WNOHANG)
+                if r == pid || r < 0 { reaped = true; break }
+                usleep(20_000)
             }
         }
-        return ToolResult.json(resultFor(job, tailBytes: tailBytes))
+    }
+    let sig = status & 0x7f
+    let exitCode = sig == 0 ? Int((status >> 8) & 0xff) : -Int(sig)
+    let state: String
+    if cancelled {
+        state = "cancelled"
+    } else if timedOut {
+        state = "timed_out"
+    } else {
+        state = exitCode == 0 ? "succeeded" : "failed"
     }
 
-    func stopCommand(args: [String: Any]) throws -> ToolResult {
-        let jobID = argString(args, "job_id")
-        lock.lock()
-        guard jobs[jobID] != nil else {
-            lock.unlock()
-            throw ToolError("Unknown command job for this connection.")
-        }
-        lock.unlock()
-        let d = stopJobID(jobID, reason: "cancelled", tailBytes: BASH_DEFAULT_TAIL)
-        return ToolResult.json(d)
-    }
-
-    private func stopJobID(_ id: String, reason: String, tailBytes: Int) -> [String: Any] {
-        lock.lock()
-        guard let job = jobs[id] else {
-            lock.unlock()
-            return [:]
-        }
-        if !job.done {
-            if job.exitCode == nil && job.stopReason == nil { job.stopReason = reason }
-            if job.exitCode == nil {
-                killGroup(job.pid, SIGTERM)
-                job.terminatedAt = Date()
+    if !cancelled && !timedOut {
+        if exitCode == 0 {
+            if let text = try? String(contentsOfFile: cwdFile, encoding: .utf8) {
+                let finalPath = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                var d: ObjCBool = false
+                if !finalPath.isEmpty,
+                   FileManager.default.fileExists(atPath: finalPath, isDirectory: &d), d.boolValue {
+                    let resolved = URL(fileURLWithPath: finalPath).resolvingSymlinksInPath().path
+                    var dd: ObjCBool = false
+                    if FileManager.default.fileExists(atPath: resolved, isDirectory: &dd), dd.boolValue {
+                        BashCwdState.shared.set(resolved)
+                    }
+                }
             }
         }
-        lock.unlock()
-        let grace = Date().addingTimeInterval(1.0)
-        while Date() < grace && !isDone(id) { usleep(20_000) }
-        if !isDone(id) {
-            lock.lock()
-            if !job.done && job.exitCode == nil { killGroup(job.pid, SIGKILL) }
-            lock.unlock()
-            let hard = Date().addingTimeInterval(3.0)
-            while Date() < hard && !isDone(id) { usleep(20_000) }
+        errno = 0
+        if Darwin.kill(-pid, 0) == 0 || errno == EPERM {
+            lingerLock.lock()
+            lingerGroups.append((pid, command, Date()))
+            if lingerGroups.count > 100 { lingerGroups.removeFirst(lingerGroups.count - 100) }
+            lingerLock.unlock()
+            dlog("background process group \(pid) still alive after command: \(command.prefix(80))")
         }
-        return resultFor(job, tailBytes: tailBytes)
     }
+
+    let out = bashReadTail(path: outPath, tailBytes: BASH_DEFAULT_TAIL)
+    let err = bashReadTail(path: errPath, tailBytes: BASH_DEFAULT_TAIL)
+    let elapsed = ((Date().timeIntervalSince(started)) * 1000).rounded() / 1000
+    var hint: Any = NSNull()
+    if state == "timed_out" {
+        hint = "Command timed out after \(String(format: "%g", timeoutSeconds))s and was stopped. Re-run with a larger timeout if needed."
+    } else if out.truncated || err.truncated {
+        hint = "Output was truncated (stdout \(out.total) bytes, stderr \(err.total) bytes). Re-run a narrower command (head, sed -n, rg) or redirect to a file and use Read."
+    }
+    let result: [String: Any] = [
+        "project": "local",
+        "cwd": cwd,
+        "state": state,
+        "exit_code": exitCode,
+        "stdout_tail": out.text,
+        "stderr_tail": err.text,
+        "elapsed_seconds": elapsed,
+        "stdout_total_bytes": out.total,
+        "stderr_total_bytes": err.total,
+        "stdout_truncated": out.truncated,
+        "stderr_truncated": err.truncated,
+        "hint": hint,
+    ]
+    return ToolResult.json(result)
 }
 
 // MARK: - Dispatcher
@@ -1207,11 +1016,7 @@ func executePortedTool(name: String, args: [String: Any], cancelPath: String?) -
     do {
         switch name {
         case "Bash":
-            return try BashJobManager.shared.bash(args: args, cancelPath: cancelPath)
-        case "command_status":
-            return try BashJobManager.shared.status(args: args)
-        case "stop_command":
-            return try BashJobManager.shared.stopCommand(args: args)
+            return try executeBashSync(args: args, cancelPath: cancelPath)
         case "Read":
             return try executeReadTool(args: args)
         case "Write":

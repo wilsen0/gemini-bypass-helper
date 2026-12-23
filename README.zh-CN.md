@@ -6,7 +6,7 @@ Gemini for macOS 会把本地 MCP server 关在 macOS 沙盒里运行——就�
 
 `gemini-bypass-helper` 是一个零外部依赖的单文件 Swift 二进制，主要解决两个痛点：
 
-- **沙盒 MCP 桥接**：Gemini 以 stdio 方式启动 `gemini-bypass-helper`；收到 `Bash`、`command_status`、`stop_command`、`Read`、`Write`、`Edit` 调用后，通过 `/tmp/gemini-bypass-helper-ipc` 转发给沙盒外的守护进程执行，不受 Gemini 沙盒限制。
+- **沙盒 MCP 桥接**：Gemini 以 stdio 方式启动 `gemini-bypass-helper`；收到 `Bash`、`Read`、`Write`、`Edit` 调用后，通过 `/tmp/gemini-bypass-helper-ipc` 转发给沙盒外的守护进程执行，不受 Gemini 沙盒限制。
 - **权限自动批准**：同一个守护进程后台轮询 Gemini 的辅助功能控件，在 Gemini 出现授权请求时，自动点击允许按钮，不用枯坐蹲守。
 
 ## 安装
@@ -38,9 +38,7 @@ LaunchAgent 每 30 秒检查一次，如果守护进程不在，就通过 `open 
 
 ## MCP 暴露的工具
 
-- `Bash(command, timeout?, description?, run_in_background?, dangerouslyDisableSandbox?)` — 从 `gemini-bridge` 原样复刻的 Claude Code 风格 Bash 工具：通过 `bash -c` 在沙盒外执行，使用过滤后的开发/会话环境变量并记住 cwd。前台最多等 20 秒，随后返回 `job_id` 交接；`timeout` 默认 120 秒（上限 600 秒）；输出按 16 KB 尾部返回，并给出总字节数和截断标记。
-- `command_status(job_id, tail_bytes?, wait_seconds?)` — 查询运行中或已结束的 Bash 作业尾部输出、状态和退出码；可等待最多 35 秒。
-- `stop_command(job_id)` — 终止 Bash 作业的进程组，并保留最后的输出。
+- `Bash(command, timeout?, description?)` — 按 `gemini-bridge` 的 Claude Code 风格 Bash 契约微调：通过 `bash -c` 在沙盒外执行，使用过滤后的开发/会话环境变量并记住 cwd。同步等待命令结束或 `timeout` 到期（默认 120 秒，上限 600 秒）；输出按 16 KB 尾部返回，并给出总字节数和截断标记。长期运行的服务请用 `nohup ... &`。
 - `Read(file_path, offset?, limit?, pages?, allow_large?)` — 从 `gemini-bridge` 原样复刻的 Read 工具：带行号文本、`offset`/`limit`、图片、PDF（依赖 `pdftotext`）和 Jupyter notebook；默认 8 MiB、`allow_large` 可到 64 MiB；记录读取状态用于过期写入校验。
 - `Write(file_path, content)` — 原子写入 UTF-8（≤8 MiB），自动建父目录、保留文件权限；已有文件必须先 Read，且改动过会拒绝覆盖。
 - `Edit(file_path, old_string, new_string, replace_all?)` — 精确字符串替换：要求唯一匹配、支持 `replace_all`、保留 CRLF、Read 前置与过期校验；`old_string=""` 可新建文件。

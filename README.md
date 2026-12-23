@@ -6,7 +6,7 @@ Gemini for macOS runs local MCP servers inside a macOS sandbox—even with "Gran
 
 `gemini-bypass-helper` is a single zero-dependency Swift binary that fixes both:
 
-- **Sandbox MCP bridge**: Gemini spawns `gemini-bypass-helper` as a stdio MCP server. Calls to `Bash`, `command_status`, `stop_command`, `Read`, `Write`, and `Edit` are forwarded over `/tmp/gemini-bypass-helper-ipc` to a daemon running outside the sandbox, so Tasks stops hitting sandbox walls.
+- **Sandbox MCP bridge**: Gemini spawns `gemini-bypass-helper` as a stdio MCP server. Calls to `Bash`, `Read`, `Write`, and `Edit` are forwarded over `/tmp/gemini-bypass-helper-ipc` to a daemon running outside the sandbox, so Tasks stops hitting sandbox walls.
 - **Permission auto-approval**: The same daemon polls Gemini's Accessibility tree and clicks Allow whenever an authorization prompt pops up, so you don't have to babysit long runs.
 
 ## Install
@@ -38,9 +38,7 @@ Open **More -> Customize -> Connected apps -> Customize -> Local MCP** and add:
 
 ## MCP tools
 
-- `Bash(command, timeout?, description?, run_in_background?, dangerouslyDisableSandbox?)` — Claude Code style Bash contract copied from `gemini-bridge`: runs `bash -c` unsandboxed with a filtered dev/session environment and persistent cwd. Foreground calls wait up to 20s, then hand off a `job_id`; `timeout` defaults to 120s (max 600s). Output is returned as 16 KB tails with total bytes/truncation flags.
-- `command_status(job_id, tail_bytes?, wait_seconds?)` — read tail/status/exit code of a running or finished Bash job; waits up to 35s if requested.
-- `stop_command(job_id)` — stop a Bash job's process group and keep its last output.
+- `Bash(command, timeout?, description?)` — Claude Code style Bash contract adapted from `gemini-bridge`: runs `bash -c` unsandboxed with a filtered dev/session environment and persistent cwd. Runs synchronously until exit or `timeout` (default 120s, max 600s); output is returned as 16 KB tails with total bytes/truncation flags. Use `nohup ... &` for long-running servers.
 - `Read(file_path, offset?, limit?, pages?, allow_large?)` — Claude Code style Read contract from `gemini-bridge`: line-numbered text, `offset`/`limit`, images, PDFs (via `pdftotext`), and Jupyter notebooks; 8 MiB default / 64 MiB with `allow_large`; tracks read state for stale-write checks.
 - `Write(file_path, content)` — atomic UTF-8 write (≤8 MiB), creates parent directories, preserves file mode; existing files must have been Read first and fail if changed since that Read.
 - `Edit(file_path, old_string, new_string, replace_all?)` — exact string replacement with unique-match requirement, `replace_all`, CRLF preservation, read-before-edit and stale-file checks; `old_string=""` creates a new file.
