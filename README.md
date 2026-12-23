@@ -6,7 +6,7 @@ Gemini for macOS runs local MCP servers inside a macOS sandbox—even with "Gran
 
 `gemini-bypass-helper` is a single zero-dependency Swift binary that fixes both:
 
-- **Sandbox MCP bridge**: Gemini spawns `gemini-bypass-helper` as a stdio MCP server. Calls to `run_command`, `read_file`, and `write_file` are forwarded over `/tmp/gemini-bypass-helper-ipc` to a daemon running outside the sandbox, so Tasks stops hitting sandbox walls.
+- **Sandbox MCP bridge**: Gemini spawns `gemini-bypass-helper` as a stdio MCP server. Calls to `Bash`, `command_status`, `stop_command`, `Read`, `Write`, and `Edit` are forwarded over `/tmp/gemini-bypass-helper-ipc` to a daemon running outside the sandbox, so Tasks stops hitting sandbox walls.
 - **Permission auto-approval**: The same daemon polls Gemini's Accessibility tree and clicks Allow whenever an authorization prompt pops up, so you don't have to babysit long runs.
 
 ## Install
@@ -38,9 +38,12 @@ Open **More -> Customize -> Connected apps -> Customize -> Local MCP** and add:
 
 ## MCP tools
 
-- `run_command(command, cwd?, timeout_ms?)` — runs `/bin/zsh -c` with your real `$HOME` and standard `PATH` (Homebrew, `~/.local/bin`, etc.). Default timeout is 120s (max 600s), up to 8 concurrent jobs. Each command runs in its own process group so timeouts and MCP cancellations kill child trees cleanly. Output is capped at 1 MB per stream (200k chars returned).
-- `read_file(path, max_bytes?)` — reads a UTF-8 text file anywhere on disk (default 1 MB, max 5 MB; rejects binary files).
-- `write_file(path, content)` — atomically writes a UTF-8 text file, creating parent directories if needed.
+- `Bash(command, timeout?, description?, run_in_background?, dangerouslyDisableSandbox?)` — Claude Code style Bash contract copied from `gemini-bridge`: runs `bash -c` unsandboxed with a filtered dev/session environment and persistent cwd. Foreground calls wait up to 20s, then hand off a `job_id`; `timeout` defaults to 120s (max 600s). Output is returned as 16 KB tails with total bytes/truncation flags.
+- `command_status(job_id, tail_bytes?, wait_seconds?)` — read tail/status/exit code of a running or finished Bash job; waits up to 35s if requested.
+- `stop_command(job_id)` — stop a Bash job's process group and keep its last output.
+- `Read(file_path, offset?, limit?, pages?, allow_large?)` — Claude Code style Read contract from `gemini-bridge`: line-numbered text, `offset`/`limit`, images, PDFs (via `pdftotext`), and Jupyter notebooks; 8 MiB default / 64 MiB with `allow_large`; tracks read state for stale-write checks.
+- `Write(file_path, content)` — atomic UTF-8 write (≤8 MiB), creates parent directories, preserves file mode; existing files must have been Read first and fail if changed since that Read.
+- `Edit(file_path, old_string, new_string, replace_all?)` — exact string replacement with unique-match requirement, `replace_all`, CRLF preservation, read-before-edit and stale-file checks; `old_string=""` creates a new file.
 - `goal(enabled)` — turns Goal mode on/off for this chat. When Gemini stops, it says continue for you.
 
 If the daemon isn't running, tool calls fall back to local (sandboxed) execution instead of hanging.
@@ -75,7 +78,7 @@ Logs live in `~/Library/Logs/`:
 
 ### "not-found" / Local Shell not connected
 
-If a Tasks chat says a tool like `custom_local_mcp__local-xxxx:run_command` is `not-found`:
+If a Tasks chat says a tool like `custom_local_mcp__local-xxxx:Bash` is `not-found`:
 
 1. Make sure the conversation is in **Tasks** mode (not regular chat).
 2. Check `~/.gemini/config/mcp_config.json`. If it is empty or invalid JSON, Gemini logs `Failed to decode mcp_config.json` and drops custom local MCP servers when the registry reloads. Repair it with:
@@ -90,7 +93,7 @@ If a Tasks chat says a tool like `custom_local_mcp__local-xxxx:run_command` is `
 
 ### Built-in policy blocks loopback or Keychain
 
-If Gemini's built-in `client:run_command` returns `POLICY_DECISION_DENY` for a local address such as `http://127.0.0.1:10086`, or a CLI cannot read the macOS Keychain (for example `colab status` fails with `Can't get password from keychain`), ask Gemini to use **Local Shell's `run_command`** instead — it runs unsandboxed. Useful examples:
+If Gemini's built-in `client:run_command` returns `POLICY_DECISION_DENY` for a local address such as `http://127.0.0.1:10086`, or a CLI cannot read the macOS Keychain (for example `colab status` fails with `Can't get password from keychain`), ask Gemini to use **Local Shell's `Bash`** instead — it runs unsandboxed. Useful examples:
 
 - Kimi WebBridge: `curl -s http://127.0.0.1:10086/status`
 - Colab CLI: use ADC to skip the Keychain: `colab --auth=adc status`
