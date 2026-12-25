@@ -11,12 +11,14 @@
 // server forwards tool calls to the helper daemon running outside any sandbox.
 // If the helper is not running, it falls back to executing locally (sandboxed).
 //
-// Design notes (v1.4.0):
+// Design notes (v1.4.1):
 //   - Helper executes jobs concurrently (up to 8) on an OperationQueue.
 //   - Helper is event-driven (kqueue on the IPC dir) with a low-frequency safety timer.
 //   - Helper publishes a heartbeat file; the MCP side detects a dead helper quickly
 //     and falls back to local execution instead of waiting for the full timeout.
-//   - The helper holds an exclusive flock() so duplicate instances cannot run.
+//   - The helper holds an exclusive flock() so duplicate instances cannot run, and
+//     keeps the lock file mtime fresh so /tmp cleanup cannot unlink it from under us;
+//     if the lock file is missing anyway, liveness falls back to the heartbeat.
 //   - Commands run in their own process group; timeout/cancel kills the whole group.
 //   - Output is captured to temp files and read with a prefix cap (no memory spikes).
 //   - MCP requests are handled asynchronously so notifications/cancelled can stop jobs.
@@ -25,7 +27,7 @@
 import Foundation
 import Darwin
 
-let VERSION = "1.4.0"
+let VERSION = "1.4.1"
 let HOME = NSHomeDirectory()
 let logPath = "\(HOME)/Library/Logs/gemini-bypass-helper.log"
 let helperLogPath = "\(HOME)/Library/Logs/gemini-bypass-helper-daemon.log"
@@ -475,10 +477,7 @@ func helperAlive() -> Bool {
     // Kernel-backed liveness: the helper holds an exclusive flock() on LOCK_PATH
     // for its whole lifetime, so the lock disappears the instant it dies.
     let fd = open(LOCK_PATH, O_RDONLY | O_CLOEXEC)
-    if fd < 0 {
-        if errno == ENOENT { return false }
-        // Could not inspect the lock file; fall through to the heartbeat check.
-    } else {
+    if fd >= 0 {
         let r = flock(fd, LOCK_SH | LOCK_NB)
         let e = errno
         if r == 0 {
@@ -490,6 +489,8 @@ func helperAlive() -> Bool {
         if e == EWOULDBLOCK { return true }
         // Other flock errors (e.g. sandbox denial): fall through to heartbeat.
     }
+    // If the lock file is missing (e.g. /tmp cleanup removed it while the daemon
+    // still holds the unlinked descriptor), fall back to the heartbeat check.
     guard let data = FileManager.default.contents(atPath: HEARTBEAT_PATH),
           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let t = obj["time"] as? NSNumber,
@@ -775,8 +776,18 @@ var heartbeatTimer: DispatchSourceTimer?
 var helperMonitor: DispatchSourceFileSystemObject?
 var helperScanTimer: DispatchSourceTimer?
 var helperCleanupTimer: DispatchSourceTimer?
+var helperLockFD: Int32 = -1
+
+func touchHelperLock() {
+    guard helperLockFD >= 0 else { return }
+    var times = [timespec(tv_sec: 0, tv_nsec: Int(UTIME_NOW)), timespec(tv_sec: 0, tv_nsec: Int(UTIME_NOW))]
+    times.withUnsafeBufferPointer { buf in
+        if let p = buf.baseAddress { _ = futimens(helperLockFD, p) }
+    }
+}
 
 func writeHeartbeat() {
+    touchHelperLock()
     let obj: [String: Any] = [
         "pid": getpid(),
         "time": Date().timeIntervalSince1970,
@@ -830,6 +841,7 @@ func runHelperLoop() -> Never {
         dlog("another helper instance is already running; exiting")
         exit(0)
     }
+    helperLockFD = lockFD
     dlog("=== gemini-bypass-helper helper \(VERSION) starting pid=\(getpid()) HOME=\(HOME) uid=\(getuid()) ===")
     startHeartbeat()
     cleanupStale()

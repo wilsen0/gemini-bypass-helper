@@ -29,7 +29,8 @@ MCP_STORE = DATA_DIR / "custom-local-mcp-servers.store"
 MCP_CONFIG = HOME / ".gemini/config/mcp_config.json"
 SKILLS_DIR = HOME / ".gemini/config/skills"
 IPC_DIR = Path("/tmp/gemini-bypass-helper-ipc")
-HEARTBEAT = IPC_DIR / "helper.heartbeat"
+HEARTBEAT = IPC_DIR / "helper.hb"
+LOCK_FILE = IPC_DIR / "helper.lock"
 INSTALL_BIN = HOME / ".local/bin/gemini-bypass-helper"
 DAEMON_BIN = HOME / ".local/bin/gemini-bypass-helper-daemon"
 REPO_BUILD = Path(__file__).resolve().parent.parent / "build/gemini-bypass-helper"
@@ -141,10 +142,12 @@ def cmd_status(_args) -> int:
     if HEARTBEAT.exists():
         try:
             hb = json.loads(HEARTBEAT.read_text())
-            age = time.time() - float(hb.get("updated_at") or hb.get("timestamp") or 0)
-            print(f"heartbeat: {hb} age={age:.1f}s")
+            age = time.time() - float(hb.get("time") or hb.get("updated_at") or hb.get("timestamp") or 0)
+            print(f"heartbeat: pid={hb.get('pid')} version={hb.get('version')} age={age:.1f}s lock={'present' if LOCK_FILE.exists() else 'MISSING'}")
         except Exception as exc:
             print(f"heartbeat: unreadable ({exc})")
+    else:
+        print("heartbeat: missing")
     r = run(["pgrep", "-f", "^/Applications/Gemini.app/Contents/MacOS/Gemini$"])
     print(f"Gemini pid: {r.stdout.strip() or '(not running)'}")
     if MCP_CONFIG.exists():
